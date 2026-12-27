@@ -18,9 +18,25 @@ function envWithDb(db: unknown) {
   };
 }
 
+type PiOpts = {
+  cancelFails?: boolean;
+  missing?: Set<string>;
+  /** Payments Pi lists as incomplete. Defaults to payments that are neither cancelled nor completed. */
+  incomplete?: () => Payment[];
+  incompleteFails?: boolean;
+};
+
+function defaultIncomplete(payments: Record<string, Payment>): Payment[] {
+  return Object.values(payments).filter((p) => {
+    const st = (p.status || {}) as Record<string, unknown>;
+    const tx = p.transaction as { txid?: string } | null;
+    return !(st.cancelled || st.user_cancelled || st.developer_completed || (tx && tx.txid));
+  });
+}
+
 async function withPi(
   payments: Record<string, Payment>,
-  opts: { cancelFails?: boolean; missing?: Set<string> },
+  opts: PiOpts,
   fn: () => Promise<void>
 ) {
   const orig = globalThis.fetch;
@@ -31,6 +47,11 @@ async function withPi(
       const token = auth.replace('Bearer ', '');
       const uid = token === 'tok-b' ? 'user-b' : 'user-a';
       return new Response(JSON.stringify({ uid, username: uid }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url === 'https://api.minepi.com/v2/payments/incomplete_server_payments') {
+      if (opts.incompleteFails) return new Response('{}', { status: 502 });
+      const list = opts.incomplete ? opts.incomplete() : defaultIncomplete(payments);
+      return new Response(JSON.stringify({ incomplete_server_payments: list }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     const cancel = url.match(/^https:\/\/api\.minepi\.com\/v2\/payments\/([^/]+)\/cancel$/);
     if (cancel) {

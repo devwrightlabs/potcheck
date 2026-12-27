@@ -492,6 +492,54 @@ function classifyLockedPayment(payment, uid) {
   return 'awaiting_approval';
 }
 
+
+/**
+ * A reservation with no payment ID is only treated as abandoned after this long.
+ * Before that, another tab may still be inside Pi Wallet.
+ */
+const STUCK_RESERVATION_MS = 10 * 60 * 1000;
+
+/**
+ * Ask Pi for incomplete payments and keep the ones that belong to this Pi user.
+ * Returns { ok: true, payments } or { ok: false } when Pi could not be checked.
+ * Callers fail closed on { ok: false }.
+ *
+ * Note: Pi documents GET /v2/payments/incomplete_server_payments as the list of
+ * incomplete App-to-User payments. Entries are filtered by user_uid here.
+ */
+async function listIncompletePaymentsForUser(env, uid) {
+  let result;
+  try {
+    result = await piPlatform(env, '/v2/payments/incomplete_server_payments', 'GET');
+  } catch {
+    return { ok: false, payments: [] };
+  }
+  if (!result.ok || !result.data || typeof result.data !== 'object') return { ok: false, payments: [] };
+  const list = Array.isArray(result.data.incomplete_server_payments)
+    ? result.data.incomplete_server_payments
+    : Array.isArray(result.data.incomplete_payments)
+      ? result.data.incomplete_payments
+      : null;
+  if (!list) return { ok: false, payments: [] };
+  const mine = [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object') return { ok: false, payments: [] };
+    const payer = typeof p.user_uid === 'string' ? p.user_uid.trim() : '';
+    if (payer && payer !== uid) continue;
+    const kind = classifyLockedPayment(p, uid);
+    if (kind === 'completed' || kind === 'cancelled') continue;
+    const id = typeof p.identifier === 'string' ? p.identifier.trim() : '';
+    if (!id) return { ok: false, payments: [] };
+    mine.push({ id, kind, payment: p });
+  }
+  return { ok: true, payments: mine };
+}
+
+function paymentReservationId(payment) {
+  const meta = payment && typeof payment.metadata === 'object' && payment.metadata ? payment.metadata : null;
+  return meta && typeof meta.reservationId === 'string' ? meta.reservationId.trim() : '';
+}
+
 async function resolveSlot(db, uid, reservationId, now) {
   const res = await db
     .prepare("UPDATE payment_slots SET state = 'resolved', updated_at = ? WHERE uid = ? AND reservation_id = ? AND state <> 'resolved'")
@@ -509,6 +557,25 @@ async function inspectLock(env, db, uid, now) {
   if (!slot || slot.state === 'resolved') return { blocking: false, slot };
   if (!slot.payment_id) {
     // Reserved but Pi has not delivered a payment ID to the server yet. Another tab may be inside Pi Wallet.
+    // Reconcile with Pi's incomplete payments for this user before deciding anything.
+    const listed = await listIncompletePaymentsForUser(env, uid);
+    if (!listed.ok) return { blocking: true, slot, status: 'unknown' };
+    if (listed.payments.length > 0) {
+      // Prefer a payment created under this reservation; otherwise adopt the first outstanding one.
+      const own = listed.payments.find((p) => paymentReservationId(p.payment) === slot.reservation_id);
+      const found = own || listed.payments[0];
+      await db
+        .prepare("UPDATE payment_slots SET payment_id = ?, state = 'pending', updated_at = ? WHERE uid = ? AND reservation_id = ? AND payment_id IS NULL AND state <> 'resolved'")
+        .bind(found.id, now, uid, slot.reservation_id)
+        .run();
+      return inspectLock(env, db, uid, now);
+    }
+    const age = now - Number(slot.created_at || 0);
+    if (slot.state === 'reserved' && Number.isFinite(age) && age >= STUCK_RESERVATION_MS) {
+      // Pi confirms no outstanding payment for this user, and the reservation is old enough to be abandoned.
+      await resolveSlot(db, uid, slot.reservation_id, now);
+      return { blocking: false, slot, status: 'released_stuck' };
+    }
     return { blocking: true, slot, status: 'reserved' };
   }
   let result;
@@ -616,6 +683,30 @@ async function handleReserve(req, env) {
       }
     }
 
+    // Archived payments from before this lock may be missing from the device. Ask Pi directly.
+    slot = await readSlot(db, uid);
+    if (!slot || slot.state === 'resolved') {
+      const listed = await listIncompletePaymentsForUser(env, uid);
+      if (!listed.ok) {
+        return json({ reserved: false, blocked: true, status: 'unknown', error: lockMessage('unknown', null) }, 409);
+      }
+      if (listed.payments.length > 0) {
+        const found = listed.payments[0];
+        const adoptRid = paymentReservationId(found.payment) || newReservationId();
+        if (!slot) {
+          await db
+            .prepare("INSERT INTO payment_slots (uid, reservation_id, payment_id, sku, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(uid) DO NOTHING")
+            .bind(uid, adoptRid, found.id, sku, now, now)
+            .run();
+        } else {
+          await db
+            .prepare("UPDATE payment_slots SET reservation_id = ?, payment_id = ?, sku = ?, state = 'pending', updated_at = ? WHERE uid = ? AND state = 'resolved'")
+            .bind(adoptRid, found.id, sku, now, uid)
+            .run();
+        }
+      }
+    }
+
     const lock = await inspectLock(env, db, uid, now);
     if (lock.blocking) {
       return json(
@@ -679,9 +770,26 @@ async function handleReleaseReservation(req, env) {
   const db = paymentsDb(env);
   if (!db) return ledgerUnavailable();
   try {
+    const now = Date.now();
+    const slot = await readSlot(db, session.uid);
+    if (!slot || slot.reservation_id !== rid || slot.payment_id || slot.state !== 'reserved') {
+      return json({ released: false });
+    }
+    // The client believes Pi Wallet never produced a payment. Confirm with Pi before releasing.
+    const listed = await listIncompletePaymentsForUser(env, session.uid);
+    if (!listed.ok) return json({ released: false, reason: 'Could not confirm with Pi that no payment is outstanding.' });
+    if (listed.payments.length > 0) {
+      const own = listed.payments.find((p) => paymentReservationId(p.payment) === rid);
+      const found = own || listed.payments[0];
+      await db
+        .prepare("UPDATE payment_slots SET payment_id = ?, state = 'pending', updated_at = ? WHERE uid = ? AND reservation_id = ? AND payment_id IS NULL AND state = 'reserved'")
+        .bind(found.id, now, session.uid, rid)
+        .run();
+      return json({ released: false, paymentId: found.id, reason: 'Pi still has an outstanding payment for this account.' });
+    }
     const res = await db
       .prepare("UPDATE payment_slots SET state = 'resolved', updated_at = ? WHERE uid = ? AND reservation_id = ? AND payment_id IS NULL AND state = 'reserved'")
-      .bind(Date.now(), session.uid, rid)
+      .bind(now, session.uid, rid)
       .run();
     return json({ released: changesOf(res) > 0 });
   } catch {
@@ -753,14 +861,22 @@ async function bindPaymentForApproval(env, db, uid, paymentId, reservationId, sk
 }
 
 
-async function recordUnlockAndResolve(env, uid, paymentId, sku) {
+async function recordUnlockAndResolve(env, uid, paymentId, sku, reservationId) {
   const db = paymentsDb(env);
   if (!db) return { ok: false };
   const now = Date.now();
+  const rid = typeof reservationId === 'string' ? reservationId.trim() : '';
   try {
+    // Resolve the slot only when it is tied to this payment: it holds this payment ID, or it is the
+    // reservation this payment was created under and has no payment ID yet. A newer reservation
+    // (for example one still waiting for its payment ID) is left untouched.
     await db.batch([
       db.prepare('INSERT INTO payment_unlocks (payment_id, uid, sku, unlocked_at) VALUES (?, ?, ?, ?) ON CONFLICT(payment_id) DO NOTHING').bind(paymentId, uid, sku, now),
-      db.prepare("UPDATE payment_slots SET state = 'resolved', payment_id = ?, updated_at = ? WHERE uid = ? AND (payment_id = ? OR payment_id IS NULL)").bind(paymentId, now, uid, paymentId),
+      db
+        .prepare(
+          "UPDATE payment_slots SET state = 'resolved', payment_id = ?, updated_at = ? WHERE uid = ? AND state <> 'resolved' AND (payment_id = ? OR (payment_id IS NULL AND ? <> '' AND reservation_id = ?))"
+        )
+        .bind(paymentId, now, uid, paymentId, rid, rid),
     ]);
     return { ok: true };
   } catch {
@@ -893,7 +1009,7 @@ async function handleVerify(req, env) {
     if (!token) {
       return json({ verified: false, reason: 'Could not issue a verified unlock. Paid features stay locked.' }, 503);
     }
-    const recorded = await recordUnlockAndResolve(env, session.uid, paymentId, sku);
+    const recorded = await recordUnlockAndResolve(env, session.uid, paymentId, sku, paymentReservationId(result.data));
     if (!recorded.ok) {
       return json({ verified: false, reason: 'Could not record the unlock. Paid features stay locked.' }, 503);
     }
@@ -976,7 +1092,7 @@ async function handleRestore(req, env) {
     if (!token) {
       return json({ verified: false, reason: 'Could not issue a verified unlock. Paid features stay locked.' }, 503);
     }
-    const recorded = await recordUnlockAndResolve(env, session.uid, paymentId, sku);
+    const recorded = await recordUnlockAndResolve(env, session.uid, paymentId, sku, paymentReservationId(payment));
     if (!recorded.ok) {
       return json({ verified: false, reason: 'Could not record the unlock. Paid features stay locked.' }, 503);
     }
@@ -1284,6 +1400,7 @@ async function handleApi(req, url, env) {
   if (p === '/api/pegpay/checkout-status') return handleCheckoutStatus(req, env);
   if (p === '/api/pegpay/cancel') return handleCancelPayment(req, env);
   if (p === '/api/pegpay/reserve') return handleReserve(req, env);
+  if (p === '/api/pegpay/release-reservation') return handleReleaseReservation(req, env);
 
   return json({ error: 'API route not found' }, 404);
 }
