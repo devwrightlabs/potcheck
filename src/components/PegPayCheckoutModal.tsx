@@ -128,7 +128,27 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
         },
         {
           onReadyForServerApproval: (paymentId) => {
-            void postAuthedJson('/api/pegpay/approve', { paymentId }, currentSession);
+            void (async () => {
+              try {
+                const res = await fetch('/api/pegpay/approve', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    Authorization: 'Bearer ' + currentSession,
+                  },
+                  body: JSON.stringify({ paymentId }),
+                });
+                const data = (await res.json().catch(() => null)) as { approved?: boolean; error?: string } | null;
+                if (!res.ok || data?.approved !== true) {
+                  setStatus('error');
+                  setMessage(data?.error || 'Payment approval failed. Paid features stay locked.');
+                }
+              } catch {
+                setStatus('error');
+                setMessage('Payment approval failed. Paid features stay locked.');
+              }
+            })();
           },
           onReadyForServerCompletion: (paymentId, txid) => {
             void (async () => {
