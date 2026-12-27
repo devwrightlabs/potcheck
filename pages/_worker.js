@@ -436,6 +436,352 @@ async function handleAuthPi(req, env) {
   return json({ verified: true, user: { uid, username }, sessionToken, expiresAtMs: now + SESSION_TTL_MS }, 200);
 }
 
+
+// ---------------------------------------------------------------------------
+// Server-side one-pending-payment-per-user lock (D1 binding PAYMENTS_DB).
+// Prepared locally only. The live D1 database and migration need Brenden's approval.
+// ---------------------------------------------------------------------------
+
+function paymentsDb(env) {
+  return env && env.PAYMENTS_DB && typeof env.PAYMENTS_DB.prepare === 'function' ? env.PAYMENTS_DB : null;
+}
+
+function ledgerUnavailable() {
+  return json(
+    {
+      approved: false,
+      reserved: false,
+      verified: false,
+      error: 'Payment tracking is not configured. Paid features stay locked.',
+      reason: 'Payment tracking is not configured. Paid features stay locked.',
+    },
+    503
+  );
+}
+
+async function readSlot(db, uid) {
+  return db.prepare('SELECT uid, reservation_id, payment_id, sku, state, created_at, updated_at FROM payment_slots WHERE uid = ?').bind(uid).first();
+}
+
+function newReservationId() {
+  return crypto.randomUUID();
+}
+
+function changesOf(result) {
+  if (!result) return 0;
+  if (result.meta && typeof result.meta.changes === 'number') return result.meta.changes;
+  if (typeof result.changes === 'number') return result.changes;
+  return 0;
+}
+
+/**
+ * Classify a stored Pi payment for the lock.
+ * resolved: confirmed cancelled by the payer, or completed (transaction present / verified / developer completed).
+ * unresolved: awaiting approval, approved and open, Pi 404, unknown, or a different payer.
+ */
+function classifyLockedPayment(payment, uid) {
+  if (!payment || typeof payment !== 'object') return 'unknown';
+  const payerUid = typeof payment.user_uid === 'string' ? payment.user_uid.trim() : '';
+  const st = payment.status && typeof payment.status === 'object' ? payment.status : {};
+  const tx = payment.transaction && typeof payment.transaction === 'object' ? payment.transaction : null;
+  const txid = tx && typeof tx.txid === 'string' ? tx.txid.trim() : '';
+  if (txid || st.transaction_verified === true || st.developer_completed === true) return 'completed';
+  if (!payerUid || payerUid !== uid) return 'other_payer';
+  if (st.cancelled || st.user_cancelled) return 'cancelled';
+  if (st.developer_approved === true) return 'open';
+  return 'awaiting_approval';
+}
+
+async function resolveSlot(db, uid, reservationId, now) {
+  const res = await db
+    .prepare("UPDATE payment_slots SET state = 'resolved', updated_at = ? WHERE uid = ? AND reservation_id = ? AND state <> 'resolved'")
+    .bind(now, uid, reservationId)
+    .run();
+  return changesOf(res) > 0;
+}
+
+/**
+ * Check the user's current lock against Pi. Returns { blocking, slot, status }.
+ * An awaiting-approval payment is cancelled on Pi when possible; it stays blocking unless Pi confirms the cancel.
+ */
+async function inspectLock(env, db, uid, now) {
+  const slot = await readSlot(db, uid);
+  if (!slot || slot.state === 'resolved') return { blocking: false, slot };
+  if (!slot.payment_id) {
+    // Reserved but Pi has not delivered a payment ID to the server yet. Another tab may be inside Pi Wallet.
+    return { blocking: true, slot, status: 'reserved' };
+  }
+  let result;
+  try {
+    result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(slot.payment_id), 'GET');
+  } catch {
+    return { blocking: true, slot, status: 'unknown' };
+  }
+  if (result.status === 404) return { blocking: true, slot, status: 'nonexistent' };
+  if (!result.ok || !result.data || typeof result.data !== 'object') return { blocking: true, slot, status: 'unknown' };
+  const kind = classifyLockedPayment(result.data, uid);
+  if (kind === 'completed' || kind === 'cancelled') {
+    await resolveSlot(db, uid, slot.reservation_id, now);
+    return { blocking: false, slot, status: kind };
+  }
+  if (kind === 'awaiting_approval') {
+    try {
+      const cancelRes = await piPlatform(env, '/v2/payments/' + encodeURIComponent(slot.payment_id) + '/cancel', 'POST');
+      if (cancelRes.ok) {
+        const again = await piPlatform(env, '/v2/payments/' + encodeURIComponent(slot.payment_id), 'GET');
+        const after = again.ok ? classifyLockedPayment(again.data, uid) : 'unknown';
+        if (after === 'cancelled') {
+          await resolveSlot(db, uid, slot.reservation_id, now);
+          return { blocking: false, slot, status: 'cancelled' };
+        }
+        if (after === 'completed') {
+          await resolveSlot(db, uid, slot.reservation_id, now);
+          return { blocking: false, slot, status: 'completed' };
+        }
+      }
+    } catch {
+      // fall through: keep blocking
+    }
+    return { blocking: true, slot, status: 'awaiting_approval' };
+  }
+  return { blocking: true, slot, status: kind };
+}
+
+function lockMessage(status, paymentId) {
+  const id = paymentId ? ' Payment ID: ' + paymentId + '.' : '';
+  if (status === 'reserved') {
+    return 'A checkout is already in progress for this Pi account, possibly in another tab. Finish or cancel it in Pi Wallet before paying again.' + id;
+  }
+  if (status === 'nonexistent') {
+    return 'Pi has no record of your earlier payment right now, so it is not confirmed cancelled. Pay stays off so you are not charged twice.' + id;
+  }
+  if (status === 'awaiting_approval') {
+    return 'Your earlier Pi payment is still awaiting approval and could not be canceled. Pay stays off until it is canceled or completed.' + id;
+  }
+  if (status === 'open') {
+    return 'Your earlier Pi payment is approved and still open in Pi Wallet. Finish or cancel it before paying again.' + id;
+  }
+  return 'Your earlier Pi payment could not be confirmed as canceled or completed. Pay stays off so you are not charged twice.' + id;
+}
+
+/**
+ * Reserve the single checkout slot for this user before Pi.createPayment.
+ * Optional priorPaymentIds lets the server adopt payment IDs the device saved before this lock existed.
+ */
+async function handleReserve(req, env) {
+  if (req.method !== 'POST') return json({ reserved: false, error: 'Method not allowed' }, 405);
+  const body = await readJsonBody(req);
+  const sku = body && typeof body.sku === 'string' ? body.sku : '';
+  if (!Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, sku)) return json({ reserved: false, error: 'Unknown SKU' }, 400);
+  if (!checkoutActive(env)) return json({ reserved: false, error: checkoutDisabledReason(env) }, 503);
+  const session = await readSession(env, req, body);
+  if (!session) return json({ reserved: false, error: 'Sign in with Pi to start checkout.' }, 401);
+  const db = paymentsDb(env);
+  if (!db) return ledgerUnavailable();
+  const uid = session.uid;
+  const now = Date.now();
+  try {
+    const prior = body && Array.isArray(body.priorPaymentIds) ? body.priorPaymentIds : [];
+    const priorIds = [];
+    for (const raw of prior.slice(0, 10)) {
+      if (typeof raw === 'string' && raw.trim() && !priorIds.includes(raw.trim())) priorIds.push(raw.trim());
+    }
+    let slot = await readSlot(db, uid);
+    if ((!slot || slot.state === 'resolved') && priorIds.length > 0) {
+      // Adopt the first saved payment that Pi does not confirm as cancelled or completed.
+      for (const pid of priorIds) {
+        let r;
+        try {
+          r = await piPlatform(env, '/v2/payments/' + encodeURIComponent(pid), 'GET');
+        } catch {
+          return json({ reserved: false, blocked: true, status: 'unknown', error: lockMessage('unknown', pid) }, 409);
+        }
+        let kind = 'unknown';
+        if (r.status === 404) kind = 'nonexistent';
+        else if (r.ok && r.data && typeof r.data === 'object') kind = classifyLockedPayment(r.data, uid);
+        if (kind === 'completed' || kind === 'cancelled') continue;
+        const rid = newReservationId();
+        if (!slot) {
+          await db
+            .prepare("INSERT INTO payment_slots (uid, reservation_id, payment_id, sku, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(uid) DO NOTHING")
+            .bind(uid, rid, pid, sku, now, now)
+            .run();
+        } else {
+          await db
+            .prepare("UPDATE payment_slots SET reservation_id = ?, payment_id = ?, sku = ?, state = 'pending', updated_at = ? WHERE uid = ? AND state = 'resolved'")
+            .bind(rid, pid, sku, now, uid)
+            .run();
+        }
+        break;
+      }
+    }
+
+    const lock = await inspectLock(env, db, uid, now);
+    if (lock.blocking) {
+      return json(
+        {
+          reserved: false,
+          blocked: true,
+          status: lock.status,
+          paymentId: lock.slot && lock.slot.payment_id ? lock.slot.payment_id : null,
+          error: lockMessage(lock.status, lock.slot && lock.slot.payment_id),
+        },
+        409
+      );
+    }
+
+    const rid = newReservationId();
+    slot = await readSlot(db, uid);
+    let claimed = 0;
+    if (!slot) {
+      const ins = await db
+        .prepare("INSERT INTO payment_slots (uid, reservation_id, payment_id, sku, state, created_at, updated_at) VALUES (?, ?, NULL, ?, 'reserved', ?, ?) ON CONFLICT(uid) DO NOTHING")
+        .bind(uid, rid, sku, now, now)
+        .run();
+      claimed = changesOf(ins);
+    } else {
+      const upd = await db
+        .prepare("UPDATE payment_slots SET reservation_id = ?, payment_id = NULL, sku = ?, state = 'reserved', created_at = ?, updated_at = ? WHERE uid = ? AND state = 'resolved'")
+        .bind(rid, sku, now, now, uid)
+        .run();
+      claimed = changesOf(upd);
+    }
+    if (claimed !== 1) {
+      const current = await readSlot(db, uid);
+      return json(
+        {
+          reserved: false,
+          blocked: true,
+          status: 'reserved',
+          error: lockMessage('reserved', current && current.payment_id),
+        },
+        409
+      );
+    }
+    return json({ reserved: true, reservationId: rid, sku });
+  } catch {
+    return json({ reserved: false, error: 'Could not reserve checkout. Paid features stay locked.' }, 503);
+  }
+}
+
+/**
+ * Release a reservation that never produced a Pi payment (Pi.createPayment failed or the user closed checkout
+ * before a payment ID existed). Only the holder of the reservation ID can release it, and only while no payment is bound.
+ */
+async function handleReleaseReservation(req, env) {
+  if (req.method !== 'POST') return json({ released: false, error: 'Method not allowed' }, 405);
+  const body = await readJsonBody(req);
+  const rid = body && typeof body.reservationId === 'string' ? body.reservationId.trim() : '';
+  if (!rid) return json({ released: false, error: 'Missing reservationId' }, 400);
+  if (!checkoutActive(env)) return json({ released: false, error: checkoutDisabledReason(env) }, 503);
+  const session = await readSession(env, req, body);
+  if (!session) return json({ released: false, error: 'Sign in with Pi first.' }, 401);
+  const db = paymentsDb(env);
+  if (!db) return ledgerUnavailable();
+  try {
+    const res = await db
+      .prepare("UPDATE payment_slots SET state = 'resolved', updated_at = ? WHERE uid = ? AND reservation_id = ? AND payment_id IS NULL AND state = 'reserved'")
+      .bind(Date.now(), session.uid, rid)
+      .run();
+    return json({ released: changesOf(res) > 0 });
+  } catch {
+    return json({ released: false, error: 'Could not release checkout.' }, 503);
+  }
+}
+
+/**
+ * Bind a payment ID to the user's slot before approving it. Returns { ok } or { ok: false, status, error }.
+ * - Slot reserved by this checkout: bind this payment (conditional update).
+ * - Slot bound to this same payment: idempotent.
+ * - Slot bound to another unresolved payment: refuse unless that payment is confirmed cancelled or completed.
+ * - No slot / resolved slot (older client or incomplete-payment recovery): claim the slot for this payment atomically.
+ */
+async function bindPaymentForApproval(env, db, uid, paymentId, reservationId, sku, now, payment) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const slot = await readSlot(db, uid);
+    if (!slot) {
+      const ins = await db
+        .prepare("INSERT INTO payment_slots (uid, reservation_id, payment_id, sku, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT(uid) DO NOTHING")
+        .bind(uid, reservationId || newReservationId(), paymentId, sku || null, now, now)
+        .run();
+      if (changesOf(ins) === 1) return { ok: true };
+      continue;
+    }
+    if (slot.payment_id === paymentId && slot.state !== 'resolved') return { ok: true };
+    if (slot.state === 'resolved') {
+      if (slot.payment_id === paymentId) return { ok: true, alreadyResolved: true };
+      // A resolved checkout: a late approval of a different payment that was created under an older reservation is refused.
+      if (reservationId && slot.reservation_id !== reservationId) {
+        return { ok: false, status: 409, error: 'This payment belongs to an earlier checkout. Pay stays off so you are not charged twice.' };
+      }
+      if (!reservationId && slot.payment_id) {
+        return { ok: false, status: 409, error: 'This payment does not match your latest checkout. Use Restore purchase instead.' };
+      }
+      const upd = await db
+        .prepare("UPDATE payment_slots SET payment_id = ?, sku = ?, state = 'pending', updated_at = ? WHERE uid = ? AND reservation_id = ? AND state = 'resolved'")
+        .bind(paymentId, sku || null, now, uid, slot.reservation_id)
+        .run();
+      if (changesOf(upd) === 1) return { ok: true };
+      continue;
+    }
+    if (slot.state === 'reserved' && !slot.payment_id) {
+      if (reservationId && slot.reservation_id !== reservationId) {
+        return { ok: false, status: 409, error: 'This payment belongs to a different checkout. Pay stays off so you are not charged twice.' };
+      }
+      if (!reservationId) {
+        // Older payment without a reservation: only bind it if it was created after this reservation started.
+        const createdMs = parseTimestampMs(payment && payment.created_at);
+        if (createdMs === null || createdMs < Number(slot.created_at)) {
+          return { ok: false, status: 409, error: 'This payment does not match the current checkout. Pay stays off so you are not charged twice.' };
+        }
+      }
+      const upd = await db
+        .prepare("UPDATE payment_slots SET payment_id = ?, state = 'pending', updated_at = ? WHERE uid = ? AND reservation_id = ? AND payment_id IS NULL AND state = 'reserved'")
+        .bind(paymentId, now, uid, slot.reservation_id)
+        .run();
+      if (changesOf(upd) === 1) return { ok: true };
+      continue;
+    }
+    // Slot holds a different payment. Only proceed if Pi confirms that payment is cancelled or completed.
+    const lock = await inspectLock(env, db, uid, now);
+    if (lock.blocking) {
+      return { ok: false, status: 409, error: lockMessage(lock.status, slot.payment_id) };
+    }
+    // Resolved now; loop to claim.
+  }
+  return { ok: false, status: 409, error: 'Another payment is already in progress for this Pi account.' };
+}
+
+
+async function recordUnlockAndResolve(env, uid, paymentId, sku) {
+  const db = paymentsDb(env);
+  if (!db) return { ok: false };
+  const now = Date.now();
+  try {
+    await db.batch([
+      db.prepare('INSERT INTO payment_unlocks (payment_id, uid, sku, unlocked_at) VALUES (?, ?, ?, ?) ON CONFLICT(payment_id) DO NOTHING').bind(paymentId, uid, sku, now),
+      db.prepare("UPDATE payment_slots SET state = 'resolved', payment_id = ?, updated_at = ? WHERE uid = ? AND (payment_id = ? OR payment_id IS NULL)").bind(paymentId, now, uid, paymentId),
+    ]);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+
+async function markSlotResolvedForPayment(env, uid, paymentId) {
+  const db = paymentsDb(env);
+  if (!db) return;
+  try {
+    await db
+      .prepare("UPDATE payment_slots SET state = 'resolved', updated_at = ? WHERE uid = ? AND payment_id = ? AND state <> 'resolved'")
+      .bind(Date.now(), uid, paymentId)
+      .run();
+  } catch {
+    // The next reserve rechecks Pi directly, so a missed update cannot unlock a second payment.
+  }
+}
+
 async function handleApprove(req, env) {
   if (req.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const body = await readJsonBody(req);
@@ -444,6 +790,7 @@ async function handleApprove(req, env) {
   if (!checkoutActive(env)) {
     return json({ approved: false, error: !paidUnlocksEnabled(env) ? checkoutDisabledReason(env) : 'Payment approval unavailable' }, 503);
   }
+  if (!paymentsDb(env)) return ledgerUnavailable();
   const session = await readSession(env, req, body);
   if (!session) return json({ approved: false, error: 'Sign in with Pi before approving a payment.' }, 401);
 
@@ -456,6 +803,14 @@ async function handleApprove(req, env) {
       requireVerified: false,
     });
     if (!check.ok) return json({ approved: false, error: check.reason }, check.status);
+
+    const db = paymentsDb(env);
+    if (!db) return ledgerUnavailable();
+    const meta = paymentRes.data && typeof paymentRes.data.metadata === 'object' ? paymentRes.data.metadata : null;
+    const metaRid = meta && typeof meta.reservationId === 'string' ? meta.reservationId.trim() : '';
+    const bodyRid = body && typeof body.reservationId === 'string' ? body.reservationId.trim() : '';
+    const bound = await bindPaymentForApproval(env, db, session.uid, paymentId, metaRid || bodyRid, check.sku, Date.now(), paymentRes.data);
+    if (!bound.ok) return json({ approved: false, error: bound.error, blocked: true }, bound.status || 409);
 
     const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId) + '/approve', 'POST');
     if (!result.ok) return json({ approved: false, error: 'Pi payment approval failed' }, 502);
@@ -538,6 +893,10 @@ async function handleVerify(req, env) {
     if (!token) {
       return json({ verified: false, reason: 'Could not issue a verified unlock. Paid features stay locked.' }, 503);
     }
+    const recorded = await recordUnlockAndResolve(env, session.uid, paymentId, sku);
+    if (!recorded.ok) {
+      return json({ verified: false, reason: 'Could not record the unlock. Paid features stay locked.' }, 503);
+    }
     return json({ verified: true, sku, token, exp, attribution: 'Powered by PegPay', custody: 'non-custodial' });
   } catch {
     return json({ verified: false, reason: 'Payment verification failed. Paid features stay locked.' }, 502);
@@ -616,6 +975,10 @@ async function handleRestore(req, env) {
     const token = await issueEntitlement(env, { sku, paymentId, uid: session.uid, exp });
     if (!token) {
       return json({ verified: false, reason: 'Could not issue a verified unlock. Paid features stay locked.' }, 503);
+    }
+    const recorded = await recordUnlockAndResolve(env, session.uid, paymentId, sku);
+    if (!recorded.ok) {
+      return json({ verified: false, reason: 'Could not record the unlock. Paid features stay locked.' }, 503);
     }
     return json({ verified: true, restored: true, sku, token, exp, attribution: 'Powered by PegPay', custody: 'non-custodial' });
   } catch {
@@ -783,6 +1146,7 @@ async function handleCancelPayment(req, env) {
     }
     const st = payment.status && typeof payment.status === 'object' ? payment.status : {};
     if (st.cancelled || st.user_cancelled) {
+      await markSlotResolvedForPayment(env, session.uid, paymentId);
       return json({
         cancelled: true,
         status: 'cancelled',
@@ -830,6 +1194,7 @@ async function handleCancelPayment(req, env) {
         502
       );
     }
+    await markSlotResolvedForPayment(env, session.uid, paymentId);
     return json({
       cancelled: true,
       status: 'cancelled',
@@ -918,6 +1283,7 @@ async function handleApi(req, url, env) {
   if (p === '/api/pegpay/payment-status') return handlePaymentStatus(req, env);
   if (p === '/api/pegpay/checkout-status') return handleCheckoutStatus(req, env);
   if (p === '/api/pegpay/cancel') return handleCancelPayment(req, env);
+  if (p === '/api/pegpay/reserve') return handleReserve(req, env);
 
   return json({ error: 'API route not found' }, 404);
 }
