@@ -874,3 +874,348 @@ describe('Pi sign-in fails closed and incomplete payments are recovered', () => 
     }
   });
 });
+
+describe('restore purchase after a completed payment was not unlocked', () => {
+  const assets = {
+    fetch: async () => new Response('<html>PotCheck</html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+  };
+  const env = {
+    ASSETS: assets,
+    PEGPAY: {
+      fetch: async () => new Response(JSON.stringify({ piUsdRate: 0.05 }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    },
+    PI_API_KEY: 'pi-test-key',
+    ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+  };
+
+  function memoryStorage() {
+    const store = new Map<string, string>();
+    return {
+      store,
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, String(v)); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => store.clear(),
+        key: () => null,
+        length: 0,
+      } as Storage,
+    };
+  }
+
+  async function withWindow<T>(fn: (store: Map<string, string>) => Promise<T>): Promise<T> {
+    const g = globalThis as unknown as { window?: unknown };
+    const prev = g.window;
+    const mem = memoryStorage();
+    g.window = { localStorage: mem.localStorage };
+    try {
+      return await fn(mem.store);
+    } finally {
+      if (prev === undefined) delete g.window;
+      else g.window = prev;
+    }
+  }
+
+  /** Routes client /api calls into the worker and Pi Platform calls into the mocked Pi ledger. */
+  async function withPiLedger(
+    ledger: { payments: Record<string, Record<string, unknown>>; users: Record<string, { uid: string; username: string }>; completed: string[] },
+    fn: () => Promise<void>
+  ) {
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.minepi.com/v2/me') {
+        const auth = String((init?.headers as Record<string, string>)?.Authorization || (init?.headers as Record<string, string>)?.authorization || '');
+        const user = ledger.users[auth.replace('Bearer ', '')];
+        return user
+          ? new Response(JSON.stringify(user), { status: 200, headers: { 'content-type': 'application/json' } })
+          : new Response('{}', { status: 401 });
+      }
+      const m = url.match(/^https:\/\/api\.minepi\.com\/v2\/payments\/([^/]+)(\/(approve|complete))?$/);
+      if (m) {
+        const payment = ledger.payments[decodeURIComponent(m[1])];
+        if (!payment) return new Response('{}', { status: 404 });
+        if (m[3] === 'complete') {
+          ledger.completed.push(decodeURIComponent(m[1]));
+          (payment.status as Record<string, unknown>).developer_completed = true;
+        }
+        return new Response(JSON.stringify(payment), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('/api/')) {
+        return worker.fetch(new Request('https://potcheck.test' + url, init), env);
+      }
+      return new Response('unexpected ' + url, { status: 500 });
+    }) as typeof fetch;
+    try {
+      await fn();
+    } finally {
+      globalThis.fetch = orig;
+    }
+  }
+
+  async function sessionFor(accessToken: string) {
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/auth/pi', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accessToken }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { sessionToken: string }).sessionToken;
+  }
+
+  async function quoteFor(sessionToken: string, sku = 'home_shelf_pass') {
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionToken },
+        body: JSON.stringify({ sku }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    return (await res.json()) as { quoteId: string; piAmount: number; quoteToken: string };
+  }
+
+  async function unlockedSkus(sessionToken: string) {
+    const g = globalThis as unknown as { window?: { localStorage: Storage } };
+    const tokens = JSON.parse(g.window!.localStorage.getItem('potcheck.entitlement.tokens') || '[]') as string[];
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/entitlement', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionToken },
+        body: JSON.stringify({ tokens }),
+      }),
+      env
+    );
+    return ((await res.json()) as { skus: string[] }).skus;
+  }
+
+  it('restores the unlock for the original payer after verification fails following completion', async () => {
+    const { recoverIncompletePayment, restorePurchases, loadPendingPayments, isPayBlockedByPendingPayment } = await import('../utils/piSdk.ts');
+    await withWindow(async (store) => {
+      const ledger = {
+        users: { 'tok-payer': { uid: 'payer-1', username: 'payer' } },
+        payments: {} as Record<string, Record<string, unknown>>,
+        completed: [] as string[],
+      };
+      await withPiLedger(ledger, async () => {
+        const session = await sessionFor('tok-payer');
+        const quote = await quoteFor(session);
+        ledger.payments.pay_restore = {
+          identifier: 'pay_restore',
+          user_uid: 'payer-1',
+          amount: quote.piAmount,
+          created_at: new Date().toISOString(),
+          metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+          transaction: { txid: 'tx_restore', verified: true },
+          status: { developer_approved: true, transaction_verified: false, developer_completed: false },
+        };
+
+        // Verification fails right after the payment is completed (transaction not yet verified on Pi).
+        await recoverIncompletePayment(
+          { identifier: 'pay_restore', transaction: { txid: 'tx_restore' }, metadata: { sku: 'home_shelf_pass' } },
+          session
+        );
+        assert.deepEqual(ledger.completed, ['pay_restore']);
+        assert.equal(store.has('potcheck.entitlement.tokens'), false);
+        assert.equal(loadPendingPayments()[0]?.paymentId, 'pay_restore');
+        assert.equal(isPayBlockedByPendingPayment(), true);
+
+        // Later Pi marks the transaction verified. The payment is no longer incomplete, so restore is the only path.
+        (ledger.payments.pay_restore.status as Record<string, unknown>).transaction_verified = true;
+        const result = await restorePurchases(session);
+        assert.equal(result.restored, true);
+        assert.equal(result.sku, 'home_shelf_pass');
+        assert.deepEqual(await unlockedSkus(session), ['home_shelf_pass']);
+        assert.equal(loadPendingPayments().length, 0);
+        assert.equal(isPayBlockedByPendingPayment(), false);
+        // Restore never completes or charges again.
+        assert.deepEqual(ledger.completed, ['pay_restore']);
+      });
+    });
+  });
+
+  it('restores when the payment metadata has no known SKU but carries the signed quote', async () => {
+    const { recoverIncompletePayment, restorePurchases } = await import('../utils/piSdk.ts');
+    await withWindow(async () => {
+      const ledger = {
+        users: { 'tok-payer': { uid: 'payer-1', username: 'payer' } },
+        payments: {} as Record<string, Record<string, unknown>>,
+        completed: [] as string[],
+      };
+      await withPiLedger(ledger, async () => {
+        const session = await sessionFor('tok-payer');
+        const quote = await quoteFor(session, 'sitter_season_pack');
+        ledger.payments.pay_nosku = {
+          identifier: 'pay_nosku',
+          user_uid: 'payer-1',
+          amount: quote.piAmount,
+          created_at: new Date().toISOString(),
+          metadata: { app: 'potcheck', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+          transaction: { txid: 'tx_nosku', verified: true },
+          status: { developer_approved: true, transaction_verified: true, developer_completed: false },
+        };
+        await recoverIncompletePayment({ identifier: 'pay_nosku', transaction: { txid: 'tx_nosku' }, metadata: {} }, session);
+        const result = await restorePurchases(session);
+        assert.equal(result.restored, true);
+        assert.equal(result.sku, 'sitter_season_pack');
+        assert.deepEqual(await unlockedSkus(session), ['sitter_season_pack']);
+      });
+    });
+  });
+
+  it('does not let another user restore the original payer\'s purchase', async () => {
+    const { recoverIncompletePayment, restorePurchases, loadPendingPayments } = await import('../utils/piSdk.ts');
+    await withWindow(async (store) => {
+      const ledger = {
+        users: {
+          'tok-payer': { uid: 'payer-1', username: 'payer' },
+          'tok-other': { uid: 'other-2', username: 'other' },
+        },
+        payments: {} as Record<string, Record<string, unknown>>,
+        completed: [] as string[],
+      };
+      await withPiLedger(ledger, async () => {
+        const payer = await sessionFor('tok-payer');
+        const other = await sessionFor('tok-other');
+        const quote = await quoteFor(payer);
+        ledger.payments.pay_shared = {
+          identifier: 'pay_shared',
+          user_uid: 'payer-1',
+          amount: quote.piAmount,
+          created_at: new Date().toISOString(),
+          metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+          transaction: { txid: 'tx_shared', verified: true },
+          status: { developer_approved: true, transaction_verified: false, developer_completed: false },
+        };
+        await recoverIncompletePayment(
+          { identifier: 'pay_shared', transaction: { txid: 'tx_shared' }, metadata: { sku: 'home_shelf_pass' } },
+          payer
+        );
+        (ledger.payments.pay_shared.status as Record<string, unknown>).transaction_verified = true;
+
+        const otherResult = await restorePurchases(other);
+        assert.equal(otherResult.restored, false);
+        assert.match(otherResult.message, /different Pi account/);
+        assert.equal(store.has('potcheck.entitlement.tokens'), false);
+        assert.deepEqual(await unlockedSkus(other), []);
+        assert.equal(loadPendingPayments().length, 1);
+
+        const direct = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/restore', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + other },
+            body: JSON.stringify({ paymentId: 'pay_shared', sku: 'home_shelf_pass' }),
+          }),
+          env
+        );
+        assert.equal(direct.status, 403);
+        assert.equal(((await direct.json()) as { token?: string }).token, undefined);
+
+        const payerResult = await restorePurchases(payer);
+        assert.equal(payerResult.restored, true);
+        assert.deepEqual(await unlockedSkus(payer), ['home_shelf_pass']);
+      });
+    });
+  });
+
+  it('keeps an incomplete payment with no transaction open, blocks Pay, and tells the user', async () => {
+    const { recoverIncompletePayment, restorePurchases, hasOpenPiPayment, isPayBlockedByPendingPayment, loadPaymentNotice, NO_TRANSACTION_MESSAGE } =
+      await import('../utils/piSdk.ts');
+    await withWindow(async () => {
+      const ledger = {
+        users: { 'tok-payer': { uid: 'payer-1', username: 'payer' } },
+        payments: {} as Record<string, Record<string, unknown>>,
+        completed: [] as string[],
+      };
+      await withPiLedger(ledger, async () => {
+        const session = await sessionFor('tok-payer');
+        const quote = await quoteFor(session);
+        ledger.payments.pay_notx = {
+          identifier: 'pay_notx',
+          user_uid: 'payer-1',
+          amount: quote.piAmount,
+          created_at: new Date().toISOString(),
+          metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+          status: { developer_approved: false, transaction_verified: false, developer_completed: false },
+        };
+        await recoverIncompletePayment({ identifier: 'pay_notx', metadata: { sku: 'home_shelf_pass' } }, session);
+        assert.equal(hasOpenPiPayment(), true);
+        assert.equal(isPayBlockedByPendingPayment(), true);
+        assert.equal(loadPaymentNotice(), NO_TRANSACTION_MESSAGE);
+        assert.match(NO_TRANSACTION_MESSAGE, /no transaction yet/);
+        assert.deepEqual(ledger.completed, []);
+
+        const result = await restorePurchases(session);
+        assert.equal(result.restored, false);
+        assert.match(result.message, /no transaction yet/);
+        assert.equal(isPayBlockedByPendingPayment(), true);
+      });
+    });
+  });
+
+  it('mocked end-to-end: one Pi payment unlocks only the payer', async () => {
+    const { rememberPendingPayment, forgetPendingPayment, restorePurchases } = await import('../utils/piSdk.ts');
+    await withWindow(async () => {
+      const ledger = {
+        users: {
+          'tok-payer': { uid: 'payer-1', username: 'payer' },
+          'tok-other': { uid: 'other-2', username: 'other' },
+        },
+        payments: {} as Record<string, Record<string, unknown>>,
+        completed: [] as string[],
+      };
+      await withPiLedger(ledger, async () => {
+        const payer = await sessionFor('tok-payer');
+        const other = await sessionFor('tok-other');
+        const quote = await quoteFor(payer);
+        // Checkout: approval, wallet transaction, completion.
+        ledger.payments.pay_e2e = {
+          identifier: 'pay_e2e',
+          user_uid: 'payer-1',
+          amount: quote.piAmount,
+          created_at: new Date().toISOString(),
+          metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+          transaction: { txid: 'tx_e2e', verified: true },
+          status: { developer_approved: true, transaction_verified: true, developer_completed: false },
+        };
+        rememberPendingPayment({ paymentId: 'pay_e2e', txid: 'tx_e2e', sku: 'home_shelf_pass', state: 'awaiting_restore' });
+        const complete = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/complete', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + payer },
+            body: JSON.stringify({ paymentId: 'pay_e2e', txid: 'tx_e2e' }),
+          }),
+          env
+        );
+        assert.equal(complete.status, 200);
+        const verify = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + payer },
+            body: JSON.stringify({ paymentId: 'pay_e2e', txid: 'tx_e2e', sku: 'home_shelf_pass' }),
+          }),
+          env
+        );
+        assert.equal(verify.status, 200);
+        const verified = (await verify.json()) as { verified: boolean; token: string };
+        assert.equal(verified.verified, true);
+        const g = globalThis as unknown as { window: { localStorage: Storage } };
+        g.window.localStorage.setItem('potcheck.entitlement.tokens', JSON.stringify([verified.token]));
+        forgetPendingPayment('pay_e2e');
+        assert.deepEqual(await unlockedSkus(payer), ['home_shelf_pass']);
+
+        // The same entitlement token presented by another signed-in user unlocks nothing.
+        assert.deepEqual(await unlockedSkus(other), []);
+        rememberPendingPayment({ paymentId: 'pay_e2e', txid: 'tx_e2e', sku: 'home_shelf_pass', state: 'awaiting_restore' });
+        const otherRestore = await restorePurchases(other);
+        assert.equal(otherRestore.restored, false);
+        assert.deepEqual(await unlockedSkus(other), []);
+        assert.deepEqual(ledger.completed, ['pay_e2e']);
+      });
+    });
+  });
+});
