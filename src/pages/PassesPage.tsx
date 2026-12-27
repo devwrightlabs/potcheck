@@ -4,7 +4,9 @@ import {
   hasRestorablePayment,
   isPayBlockedByPendingPayment,
   loadPaymentNotice,
-  pendingPaymentIds,
+  archivePendingPayment,
+  fetchCheckoutEnabled,
+  pendingPaymentRecords,
   pendingStorageFailed,
   restorePurchases,
   setActivePaymentUser,
@@ -31,7 +33,8 @@ export function PassesPage({
   const [notice, setNotice] = useState<string | null>(() => loadPaymentNotice());
   const [restoring, setRestoring] = useState(false);
   const [manualId, setManualId] = useState('');
-  const [pendingIds, setPendingIds] = useState(() => pendingPaymentIds());
+  const [pendingRecords, setPendingRecords] = useState(() => pendingPaymentRecords());
+  const [checkoutEnabled, setCheckoutEnabled] = useState(false);
   const [storageIssue, setStorageIssue] = useState(() => pendingStorageFailed());
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -39,7 +42,7 @@ export function PassesPage({
     setPayBlocked(isPayBlockedByPendingPayment());
     setRestorable(hasRestorablePayment());
     setNotice(loadPaymentNotice());
-    setPendingIds(pendingPaymentIds());
+    setPendingRecords(pendingPaymentRecords());
     setStorageIssue(pendingStorageFailed());
   }
 
@@ -68,6 +71,16 @@ export function PassesPage({
     setActivePaymentUser(userId);
     refreshPaymentState();
   }, [userId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchCheckoutEnabled().then((enabled) => {
+      if (!cancelled) setCheckoutEnabled(enabled);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -119,7 +132,7 @@ export function PassesPage({
         {!signedIn && <p className="mt-2 text-xs text-[#4E6356]">Sign in with Pi to restore a purchase.</p>}
       </section>
 
-      {(notice || payBlocked || restorable || pendingIds.length > 0 || storageIssue) && (
+      {(notice || payBlocked || restorable || pendingRecords.length > 0 || storageIssue) && (
         <section className="rounded-3xl border border-[#E7C7B4] bg-[#FFF8F4] p-4" aria-live="polite">
           <p className="text-sm leading-relaxed text-[#8A3E22]" role="status">
             {notice || 'A Pi payment is waiting. Pay stays off until it is finished, canceled, or restored.'}
@@ -129,7 +142,9 @@ export function PassesPage({
               This browser could not save the payment ID. Copy it now so you can restore the purchase later.
             </p>
           )}
-          {pendingIds.map((paymentId) => (
+          {pendingRecords.map((record) => {
+            const paymentId = record.paymentId;
+            return (
             <div key={paymentId} className="mt-3 rounded-2xl border border-[#E7C7B4] bg-white p-3">
               <p className="text-xs font-bold text-[#1F4D3A]">Payment ID</p>
               <input
@@ -146,8 +161,31 @@ export function PassesPage({
               >
                 {copiedId === paymentId ? 'Copied' : 'Copy payment ID'}
               </button>
+              {record.archived && (
+                <p className="mt-2 text-xs leading-relaxed text-[#4E6356]">
+                  Archived. This payment ID stays here so you can restore it later.
+                </p>
+              )}
+              {!record.uid && (
+                <p className="mt-2 text-xs leading-relaxed text-[#4E6356]">
+                  This saved payment is not assigned to an account until the server confirms who paid.
+                </p>
+              )}
+              {!record.archived && record.statusUnknown && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    archivePendingPayment(paymentId);
+                    refreshPaymentState();
+                  }}
+                  className="mt-2 inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[#C4653A] bg-white text-sm font-extrabold text-[#C4653A]"
+                >
+                  Archive this payment and retry
+                </button>
+              )}
             </div>
-          ))}
+            );
+          })}
           {signedIn && (
             <button
               type="button"
@@ -182,8 +220,9 @@ export function PassesPage({
             </ul>
             <button
               type="button"
-              disabled={owned || payBlocked}
+              disabled={owned || payBlocked || !checkoutEnabled}
               onClick={() => {
+                if (!checkoutEnabled) return;
                 if (isPayBlockedByPendingPayment()) {
                   refreshPaymentState();
                   return;
@@ -192,12 +231,23 @@ export function PassesPage({
               }}
               className="mt-3 inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-[#1F4D3A] text-sm font-extrabold text-white disabled:opacity-60"
             >
-              {owned ? 'Unlocked' : payBlocked ? 'Pay unavailable while a Pi payment is open' : `Pay ${prices[product.sku] ?? ''} with Pi`.replace('  ', ' ')}
+              {owned
+                ? 'Unlocked'
+                : !checkoutEnabled
+                  ? 'Checkout unavailable'
+                  : payBlocked
+                    ? 'Pay unavailable while a Pi payment is open'
+                    : `Pay ${prices[product.sku] ?? ''} with Pi`.replace('  ', ' ')}
             </button>
           </article>
         );
       })}
 
+      {!checkoutEnabled && (
+        <p className="text-center text-xs text-[#4E6356]">
+          Paid checkout is unavailable because payment verification is not configured. Paid features stay locked.
+        </p>
+      )}
       <p className="text-center text-xs text-[#4E6356]">Powered by PegPay · Non-custodial · One-time, no auto-renew</p>
     </div>
   );

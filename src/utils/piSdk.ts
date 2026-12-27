@@ -136,6 +136,12 @@ export interface PendingPayment {
   uid: string;
   /** open: no transaction yet or still in the wallet. awaiting_restore: completed (or completion attempted) but not unlocked. */
   state: 'open' | 'awaiting_restore';
+  /** Set aside by the user when the server could not determine the payment status. Does not block Pay. The ID stays available for manual restore. */
+  archived?: boolean;
+  /** Accounts the server confirmed are not the payer of an unassigned legacy record. */
+  excludedUids?: string[];
+  /** True after a status check could not determine the payment status. */
+  statusUnknown?: boolean;
 }
 
 let memoryPending: PendingPayment[] | null = null;
@@ -164,6 +170,11 @@ function normalizePending(parsed: unknown): PendingPayment[] {
       sku: typeof item.sku === 'string' ? item.sku : '',
       uid: typeof item.uid === 'string' ? item.uid : '',
       state: item.state === 'open' ? 'open' : 'awaiting_restore',
+      ...(item.archived === true ? { archived: true } : {}),
+      ...(item.statusUnknown === true ? { statusUnknown: true } : {}),
+      ...(Array.isArray(item.excludedUids)
+        ? { excludedUids: item.excludedUids.filter((uid): uid is string => typeof uid === 'string' && Boolean(uid)) }
+        : {}),
     }));
 }
 
@@ -188,13 +199,11 @@ function allPendingPayments(): PendingPayment[] {
 }
 
 function belongsToActiveUser(item: PendingPayment): boolean {
+  // Legacy records with no uid stay unassigned until the server confirms the payer.
+  // They remain visible to each signed-in account so the original payer can still find them.
+  if (activeUid && item.excludedUids?.includes(activeUid)) return false;
   if (!activeUid) return !item.uid;
   return !item.uid || item.uid === activeUid;
-}
-
-function bindUnscoped(list: PendingPayment[]): PendingPayment[] {
-  if (!activeUid) return list;
-  return list.map((item) => (item.uid ? item : { ...item, uid: activeUid as string }));
 }
 
 export function resetPendingPaymentMemory(): void {
@@ -205,10 +214,8 @@ export function resetPendingPaymentMemory(): void {
 }
 
 export function setActivePaymentUser(uid: string | null): void {
+  // Do not bind unassigned legacy records to whichever account signs in first.
   activeUid = uid && uid.trim() ? uid.trim() : null;
-  if (!activeUid) return;
-  const all = allPendingPayments();
-  if (all.some((item) => !item.uid)) writePendingPayments(bindUnscoped(all));
 }
 
 export function pendingStorageFailed(): boolean {
@@ -216,11 +223,15 @@ export function pendingStorageFailed(): boolean {
 }
 
 export function loadPendingPayments(): PendingPayment[] {
-  return bindUnscoped(allPendingPayments()).filter(belongsToActiveUser);
+  return allPendingPayments().filter(belongsToActiveUser);
 }
 
 export function pendingPaymentIds(): string[] {
   return loadPendingPayments().map((item) => item.paymentId);
+}
+
+export function pendingPaymentRecords(): PendingPayment[] {
+  return loadPendingPayments();
 }
 
 function writePendingPayments(list: PendingPayment[]): void {
@@ -241,13 +252,17 @@ function writePendingPayments(list: PendingPayment[]): void {
 export function rememberPendingPayment(entry: Omit<PendingPayment, 'uid'> & { uid?: string }): void {
   if (!entry.paymentId) return;
   const uid = (entry.uid || activeUid || '').trim();
+  const previous = allPendingPayments().find((item) => item.paymentId === entry.paymentId);
   const all = allPendingPayments().filter((item) => item.paymentId !== entry.paymentId);
   all.push({
     paymentId: entry.paymentId,
     txid: entry.txid,
     sku: entry.sku,
-    uid,
+    // An existing unassigned legacy record stays unassigned until the server confirms the payer.
+    uid: previous ? previous.uid : uid,
     state: entry.state,
+    ...(previous?.archived ? { archived: true } : {}),
+    ...(previous?.excludedUids ? { excludedUids: previous.excludedUids } : {}),
   });
   writePendingPayments(all);
 }
@@ -256,17 +271,71 @@ export function forgetPendingPayment(paymentId: string): void {
   writePendingPayments(allPendingPayments().filter((item) => item.paymentId !== paymentId));
 }
 
-/** True while this account has an open Pi payment or a completed payment still waiting to be restored. */
+/** True while this account has an open Pi payment or a completed payment still waiting to be restored.
+ * Archived records and unassigned legacy records do not block Pay. */
 export function isPayBlockedByPendingPayment(): boolean {
-  return loadPendingPayments().length > 0;
+  return loadPendingPayments().some((item) => {
+    if (item.archived) return false;
+    if (!item.uid) return !activeUid;
+    return item.uid === activeUid;
+  });
 }
 
 export function hasOpenPiPayment(): boolean {
-  return loadPendingPayments().some((item) => item.state === 'open');
+  return loadPendingPayments().some((item) => !item.archived && item.state === 'open');
 }
 
 export function hasRestorablePayment(): boolean {
   return loadPendingPayments().some((item) => item.state === 'awaiting_restore');
+}
+
+function updatePending(paymentId: string, patch: (item: PendingPayment) => PendingPayment): void {
+  writePendingPayments(allPendingPayments().map((item) => (item.paymentId === paymentId ? patch(item) : item)));
+}
+
+/** Bind an unassigned legacy record only after the server confirms the signed-in account is the payer. */
+function bindPendingToConfirmedPayer(paymentId: string): void {
+  if (!activeUid) return;
+  updatePending(paymentId, (item) => (item.uid ? item : { ...item, uid: activeUid as string }));
+}
+
+/** The server confirmed this account is not the payer. Leave the record unassigned for the original payer. */
+function excludeActiveUserFromPending(paymentId: string): void {
+  if (!activeUid) return;
+  const uid = activeUid;
+  updatePending(paymentId, (item) => {
+    if (item.uid) return item;
+    const excluded = item.excludedUids ?? [];
+    return excluded.includes(uid) ? item : { ...item, excludedUids: [...excluded, uid] };
+  });
+}
+
+function markStatusUnknown(paymentId: string, unknown: boolean): void {
+  updatePending(paymentId, (item) => {
+    if (unknown) return { ...item, statusUnknown: true };
+    const next = { ...item };
+    delete next.statusUnknown;
+    return next;
+  });
+}
+
+/** Archive a pending record whose status could not be determined, so Pay can be retried. Keeps the ID for manual restore. */
+export function archivePendingPayment(paymentId: string): boolean {
+  const item = allPendingPayments().find((entry) => entry.paymentId === paymentId);
+  if (!item || !belongsToActiveUser(item) || item.statusUnknown !== true) return false;
+  updatePending(paymentId, (entry) => ({ ...entry, archived: true }));
+  return true;
+}
+
+export async function fetchCheckoutEnabled(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/pegpay/checkout-status', { headers: { Accept: 'application/json' } });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => null)) as { checkoutEnabled?: boolean } | null;
+    return data?.checkoutEnabled === true;
+  } catch {
+    return false;
+  }
 }
 
 export function loadPaymentNotice(): string | null {
@@ -374,14 +443,31 @@ export async function restorePurchases(sessionToken: string | null, paymentId?: 
         message = 'This Pi payment was canceled. You can pay again.';
         continue;
       }
+      if (res.status === 403) {
+        excludeActiveUserFromPending(item.paymentId);
+        message = 'This payment belongs to a different Pi account. Paid features stay locked.';
+        continue;
+      }
+      try {
+        const checked = await readPaymentStatus(item.paymentId, sessionToken);
+        const status = typeof checked.data?.status === 'string' ? checked.data.status : 'unknown';
+        if (checked.http === 200 && checked.data?.clear === true && CLEARABLE_STATUSES.has(status)) {
+          forgetPendingPayment(item.paymentId);
+          message = checked.data.reason || 'This Pi payment was canceled. You can pay again.';
+          continue;
+        }
+        if (checked.http === 200 && status !== 'unknown') {
+          applyPayerConfirmation(item.paymentId, checked.data);
+          markStatusUnknown(item.paymentId, false);
+        } else {
+          markStatusUnknown(item.paymentId, true);
+        }
+      } catch {
+        markStatusUnknown(item.paymentId, true);
+      }
       if (data?.open === true || res.status === 409) {
         rememberPendingPayment({ ...item, state: 'open' });
         message = NO_TRANSACTION_MESSAGE;
-        continue;
-      }
-      if (res.status === 403) {
-        // Not the original payer. Keep the record for the payer, but never unlock this account.
-        message = 'This payment belongs to a different Pi account. Paid features stay locked.';
         continue;
       }
       message = (data?.reason || 'Purchase could not be restored yet. Paid features stay locked.');
@@ -397,33 +483,64 @@ export async function restorePurchases(sessionToken: string | null, paymentId?: 
   return { restored: false, message };
 }
 
+type PaymentStatusReport = {
+  status?: string;
+  clear?: boolean;
+  payerMatches?: boolean;
+  reason?: string;
+};
+
+const CLEARABLE_STATUSES = new Set(['cancelled', 'never_approved', 'nonexistent']);
+
+async function readPaymentStatus(paymentId: string, sessionToken: string): Promise<{ http: number; data: PaymentStatusReport | null }> {
+  const res = await fetch('/api/pegpay/payment-status', {
+    method: 'POST',
+    headers: authHeaders(sessionToken),
+    body: JSON.stringify({ paymentId }),
+  });
+  const data = (await res.json().catch(() => null)) as PaymentStatusReport | null;
+  return { http: res.status, data };
+}
+
+function applyPayerConfirmation(paymentId: string, data: PaymentStatusReport | null): void {
+  if (!data || typeof data.payerMatches !== 'boolean') return;
+  if (data.payerMatches) bindPendingToConfirmedPayer(paymentId);
+  else excludeActiveUserFromPending(paymentId);
+}
+
 /**
- * Ask the server whether a pending payment was canceled or never completed.
- * Clears the local record only when the server confirms that. Completed payments stay until restored.
+ * Ask the server whether a pending payment was canceled, never approved, or does not exist.
+ * Clears the local record only for those confirmed statuses.
+ * If the status cannot be determined, the record stays and can be archived, and its ID stays available for manual restore.
+ * A completed payment is restored only when the server verifies it for the original payer.
  */
 export async function reconcilePendingPayment(paymentId: string, sessionToken: string | null): Promise<'cleared' | 'kept' | 'restored'> {
   if (!paymentId || !sessionToken) return 'kept';
   try {
-    const res = await fetch('/api/pegpay/restore', {
-      method: 'POST',
-      headers: authHeaders(sessionToken),
-      body: JSON.stringify({ paymentId }),
-    });
-    const data = (await res.json().catch(() => null)) as
-      | { verified?: boolean; sku?: string; token?: string; cancelled?: boolean; open?: boolean }
-      | null;
-    if (res.ok && data?.verified === true && typeof data.token === 'string' && data.token) {
-      storeEntitlementToken(data.token);
-      forgetPendingPayment(paymentId);
-      savePaymentNotice(null);
-      return 'restored';
-    }
-    if (data?.cancelled === true) {
+    const { http, data } = await readPaymentStatus(paymentId, sessionToken);
+    const status = typeof data?.status === 'string' ? data.status : 'unknown';
+    if (http === 200 && data?.clear === true && CLEARABLE_STATUSES.has(status)) {
       forgetPendingPayment(paymentId);
       return 'cleared';
     }
+    if (http === 403) {
+      excludeActiveUserFromPending(paymentId);
+      markStatusUnknown(paymentId, true);
+      return 'kept';
+    }
+    if (http !== 200 || status === 'unknown') {
+      markStatusUnknown(paymentId, true);
+      return 'kept';
+    }
+    applyPayerConfirmation(paymentId, data);
+    markStatusUnknown(paymentId, false);
+    if (status === 'completed' && data?.payerMatches !== false) {
+      const restored = await restorePurchases(sessionToken, paymentId);
+      if (restored.restored) return 'restored';
+    }
     return 'kept';
   } catch {
+    markStatusUnknown(paymentId, true);
     return 'kept';
   }
 }

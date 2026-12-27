@@ -1151,8 +1151,8 @@ describe('restore purchase after a completed payment was not unlocked', () => {
 
         const result = await restorePurchases(session);
         assert.equal(result.restored, false);
-        assert.match(result.message, /no transaction yet/);
-        assert.equal(isPayBlockedByPendingPayment(), true);
+        assert.match(result.message, /never approved/);
+        assert.equal(isPayBlockedByPendingPayment(), false);
       });
     });
   });
@@ -1366,7 +1366,7 @@ describe('pending payment recovery, storage failure, and per-user scope', () => 
     });
   });
 
-  it('keeps the pending record after a failed approval until cancellation is confirmed', async () => {
+  it('clears the pending record after a failed approval once the server reports it was never approved', async () => {
     const sdk = await import('../utils/piSdk.ts');
     sdk.resetPendingPaymentMemory();
     await withWindow(false, async () => {
@@ -1387,13 +1387,8 @@ describe('pending payment recovery, storage failure, and per-user scope', () => 
         };
         sdk.rememberPendingPayment({ paymentId: 'pay_approve_fail', txid: '', sku: 'home_shelf_pass', state: 'open' });
         const outcome = await sdk.reconcilePendingPayment('pay_approve_fail', session);
-        assert.equal(outcome, 'kept');
-        assert.deepEqual(sdk.pendingPaymentIds(), ['pay_approve_fail']);
-        assert.equal(sdk.isPayBlockedByPendingPayment(), true);
-
-        (ledger.payments.pay_approve_fail.status as Record<string, unknown>).cancelled = true;
-        const cleared = await sdk.reconcilePendingPayment('pay_approve_fail', session);
-        assert.equal(cleared, 'cleared');
+        assert.equal(outcome, 'cleared');
+        assert.deepEqual(sdk.pendingPaymentIds(), []);
         assert.equal(sdk.isPayBlockedByPendingPayment(), false);
       });
     });
@@ -1446,6 +1441,223 @@ describe('pending payment recovery, storage failure, and per-user scope', () => 
         const manual = await sdk.restorePurchases(payer, 'pay_unlock_fail');
         assert.equal(manual.restored, true);
         assert.equal(manual.sku, 'home_shelf_pass');
+      });
+    });
+  });
+});
+
+describe('pending status checks, archived retries, and legacy records', () => {
+  const assets = {
+    fetch: async () => new Response('<html>PotCheck</html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+  };
+  const configuredEnv = {
+    ASSETS: assets,
+    PEGPAY: {
+      fetch: async () => new Response(JSON.stringify({ piUsdRate: 0.05 }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    },
+    PI_API_KEY: 'pi-test-key',
+    ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+  };
+  const unconfiguredEnv = {
+    ASSETS: assets,
+    PEGPAY: configuredEnv.PEGPAY,
+    ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+  };
+
+  function memoryStorage() {
+    const store = new Map<string, string>();
+    return {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    } as Storage;
+  }
+
+  async function withWindow<T>(fn: () => Promise<T>): Promise<T> {
+    const g = globalThis as unknown as { window?: unknown };
+    const prev = g.window;
+    g.window = { localStorage: memoryStorage() };
+    try {
+      return await fn();
+    } finally {
+      if (prev === undefined) delete g.window;
+      else g.window = prev;
+    }
+  }
+
+  async function withLedger(
+    env: Record<string, unknown>,
+    ledger: { payments: Record<string, Record<string, unknown>>; users: Record<string, { uid: string; username: string }> },
+    fn: () => Promise<void>
+  ) {
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.minepi.com/v2/me') {
+        const auth = String((init?.headers as Record<string, string>)?.Authorization || '');
+        const user = ledger.users[auth.replace('Bearer ', '')];
+        return user
+          ? new Response(JSON.stringify(user), { status: 200, headers: { 'content-type': 'application/json' } })
+          : new Response('{}', { status: 401 });
+      }
+      const m = url.match(/^https:\/\/api\.minepi\.com\/v2\/payments\/([^/]+)$/);
+      if (m) {
+        const payment = ledger.payments[decodeURIComponent(m[1])];
+        if (!payment) return new Response('{}', { status: 404 });
+        return new Response(JSON.stringify(payment), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('/api/')) {
+        return worker.fetch(new Request('https://potcheck.test' + url, init), env);
+      }
+      return new Response('unexpected ' + url, { status: 500 });
+    }) as typeof fetch;
+    try {
+      await fn();
+    } finally {
+      globalThis.fetch = orig;
+    }
+  }
+
+  async function sessionFor(accessToken: string, env: Record<string, unknown>) {
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/auth/pi', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accessToken }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { sessionToken: string }).sessionToken;
+  }
+
+  it('disables starting checkout while payment verification is not configured', async () => {
+    const status = await worker.fetch(new Request('https://potcheck.test/api/pegpay/checkout-status'), unconfiguredEnv);
+    assert.equal(status.status, 200);
+    assert.equal(((await status.json()) as { checkoutEnabled: boolean }).checkoutEnabled, false);
+
+    const enabled = await worker.fetch(new Request('https://potcheck.test/api/pegpay/checkout-status'), configuredEnv);
+    assert.equal(((await enabled.json()) as { checkoutEnabled: boolean }).checkoutEnabled, true);
+
+    const sdk = await import('../utils/piSdk.ts');
+    await withLedger(unconfiguredEnv, { users: {}, payments: {} }, async () => {
+      assert.equal(await sdk.fetchCheckoutEnabled(), false);
+    });
+    await withLedger(configuredEnv, { users: {}, payments: {} }, async () => {
+      assert.equal(await sdk.fetchCheckoutEnabled(), true);
+    });
+  });
+
+  it('clears a pending record when Pi returns 404 for the payment', async () => {
+    const sdk = await import('../utils/piSdk.ts');
+    sdk.resetPendingPaymentMemory();
+    await withWindow(async () => {
+      const ledger = {
+        users: { 'tok-payer': { uid: 'payer-1', username: 'payer' } },
+        payments: {} as Record<string, Record<string, unknown>>,
+      };
+      await withLedger(configuredEnv, ledger, async () => {
+        const session = await sessionFor('tok-payer', configuredEnv);
+        sdk.setActivePaymentUser('payer-1');
+        sdk.rememberPendingPayment({ paymentId: 'pay_missing', txid: '', sku: 'home_shelf_pass', state: 'open' });
+        assert.equal(sdk.isPayBlockedByPendingPayment(), true);
+        const outcome = await sdk.reconcilePendingPayment('pay_missing', session);
+        assert.equal(outcome, 'cleared');
+        assert.deepEqual(sdk.pendingPaymentIds(), []);
+        assert.equal(sdk.isPayBlockedByPendingPayment(), false);
+      });
+    });
+  });
+
+  it('keeps a pending record when status is 503, and lets the user archive it while keeping the ID', async () => {
+    const sdk = await import('../utils/piSdk.ts');
+    sdk.resetPendingPaymentMemory();
+    await withWindow(async () => {
+      const ledger = {
+        users: { 'tok-payer': { uid: 'payer-1', username: 'payer' } },
+        payments: {} as Record<string, Record<string, unknown>>,
+      };
+      await withLedger(unconfiguredEnv, ledger, async () => {
+        const session = await sessionFor('tok-payer', unconfiguredEnv);
+        const statusRes = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/payment-status', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + session },
+            body: JSON.stringify({ paymentId: 'pay_unknown' }),
+          }),
+          unconfiguredEnv
+        );
+        assert.equal(statusRes.status, 503);
+        assert.equal(((await statusRes.json()) as { status: string; clear: boolean }).clear, false);
+
+        sdk.setActivePaymentUser('payer-1');
+        sdk.rememberPendingPayment({ paymentId: 'pay_unknown', txid: '', sku: 'home_shelf_pass', state: 'open' });
+        const outcome = await sdk.reconcilePendingPayment('pay_unknown', session);
+        assert.equal(outcome, 'kept');
+        assert.deepEqual(sdk.pendingPaymentIds(), ['pay_unknown']);
+        assert.equal(sdk.isPayBlockedByPendingPayment(), true);
+        assert.equal(sdk.pendingPaymentRecords()[0]?.statusUnknown, true);
+
+        assert.equal(sdk.archivePendingPayment('pay_unknown'), true);
+        assert.deepEqual(sdk.pendingPaymentIds(), ['pay_unknown']);
+        assert.equal(sdk.pendingPaymentRecords()[0]?.archived, true);
+        assert.equal(sdk.isPayBlockedByPendingPayment(), false);
+      });
+    });
+  });
+
+  it('leaves legacy records unassigned until the server confirms the payer, across two accounts on one device', async () => {
+    const sdk = await import('../utils/piSdk.ts');
+    sdk.resetPendingPaymentMemory();
+    await withWindow(async () => {
+      const store = (globalThis as unknown as { window: { localStorage: Storage } }).window.localStorage;
+      store.setItem(
+        'potcheck.pending.payments',
+        JSON.stringify([{ paymentId: 'pay_legacy', txid: '', sku: 'home_shelf_pass', state: 'open' }])
+      );
+      const ledger = {
+        users: {
+          'tok-other': { uid: 'other-2', username: 'other' },
+          'tok-payer': { uid: 'payer-1', username: 'payer' },
+        },
+        payments: {
+          pay_legacy: {
+            identifier: 'pay_legacy',
+            user_uid: 'payer-1',
+            amount: 1,
+            created_at: new Date().toISOString(),
+            metadata: { app: 'potcheck', sku: 'home_shelf_pass' },
+            status: { developer_approved: true, cancelled: false, transaction_verified: false },
+          },
+        } as Record<string, Record<string, unknown>>,
+      };
+      await withLedger(configuredEnv, ledger, async () => {
+        const other = await sessionFor('tok-other', configuredEnv);
+        const payer = await sessionFor('tok-payer', configuredEnv);
+
+        sdk.setActivePaymentUser('other-2');
+        const storedAfterOtherSignIn = JSON.parse(store.getItem('potcheck.pending.payments') || '[]') as { uid?: string }[];
+        assert.equal(storedAfterOtherSignIn[0]?.uid || '', '');
+        assert.deepEqual(sdk.pendingPaymentIds(), ['pay_legacy']);
+
+        const otherOutcome = await sdk.reconcilePendingPayment('pay_legacy', other);
+        assert.equal(otherOutcome, 'kept');
+        const afterOther = JSON.parse(store.getItem('potcheck.pending.payments') || '[]') as { uid?: string }[];
+        assert.equal(afterOther[0]?.uid || '', '');
+        assert.deepEqual(sdk.pendingPaymentIds(), []);
+        assert.equal(sdk.isPayBlockedByPendingPayment(), false);
+
+        sdk.setActivePaymentUser('payer-1');
+        assert.deepEqual(sdk.pendingPaymentIds(), ['pay_legacy']);
+        const payerOutcome = await sdk.reconcilePendingPayment('pay_legacy', payer);
+        assert.equal(payerOutcome, 'kept');
+        const afterPayer = JSON.parse(store.getItem('potcheck.pending.payments') || '[]') as { uid?: string }[];
+        assert.equal(afterPayer[0]?.uid, 'payer-1');
+        assert.equal(sdk.isPayBlockedByPendingPayment(), true);
       });
     });
   });
