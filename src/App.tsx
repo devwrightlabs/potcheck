@@ -28,7 +28,7 @@ import {
   saveSessionToken,
   saveShelf,
 } from './utils/shelfStore';
-import type { PiUser } from './utils/piSdk';
+import { setActivePaymentUser, type PiUser } from './utils/piSdk';
 
 export function App() {
   const [ready, setReady] = useState(false);
@@ -42,6 +42,7 @@ export function App() {
     const storedUser = loadPiUser();
     const storedSession = loadSessionToken();
     setUser(storedUser);
+    setActivePaymentUser(storedUser?.uid ?? null);
     setSessionToken(storedSession);
     setShelf(loadShelf());
     const tokens = loadEntitlementTokens();
@@ -58,6 +59,7 @@ export function App() {
 
   function handleSignedIn(next: PiUser, nextSessionToken: string | null) {
     setUser(next);
+    setActivePaymentUser(next.uid);
     setSessionToken(nextSessionToken);
     savePiUser(next);
     saveSessionToken(nextSessionToken);
@@ -108,6 +110,7 @@ export function App() {
                     onCheckout={setCheckoutSku}
                     sessionToken={sessionToken}
                     signedIn={Boolean(user && sessionToken)}
+                    userId={user?.uid ?? null}
                     onRestored={() => {
                       void checkEntitlementTokens(loadEntitlementTokens(), sessionToken).then(setUnlocked);
                     }}

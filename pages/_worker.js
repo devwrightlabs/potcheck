@@ -546,6 +546,17 @@ async function handleRestore(req, env) {
       return json({ verified: false, reason: 'Payment was not verified. Paid features stay locked.' }, 402);
     }
     const payment = result.data;
+    const status = payment.status && typeof payment.status === 'object' ? payment.status : {};
+    if (status.cancelled || status.user_cancelled) {
+      return json(
+        {
+          verified: false,
+          cancelled: true,
+          reason: 'This Pi payment was canceled. You can pay again.',
+        },
+        402
+      );
+    }
     const tx = payment.transaction && typeof payment.transaction === 'object' ? payment.transaction : null;
     const txid = tx && typeof tx.txid === 'string' ? tx.txid.trim() : '';
     if (!txid) {
@@ -567,7 +578,15 @@ async function handleRestore(req, env) {
       now,
     });
     if (!check.ok) {
-      return json({ verified: false, reason: check.reason + ' Paid features stay locked.' }, check.status);
+      const cancelled = check.reason === 'Payment was canceled.';
+      return json(
+        {
+          verified: false,
+          ...(cancelled ? { cancelled: true } : {}),
+          reason: check.reason + ' Paid features stay locked.',
+        },
+        check.status
+      );
     }
     const sku = check.sku;
     const baseMs = check.paymentCreatedMs ?? check.quote.iat;

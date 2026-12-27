@@ -14,8 +14,11 @@ import {
   forgetPendingPayment,
   initPiSdk,
   isPayBlockedByPendingPayment,
+  reconcileCurrentPendingPayments,
+  reconcilePendingPayment,
   rememberPendingPayment,
   savePaymentNotice,
+  setActivePaymentUser,
   type PiUser,
 } from '../utils/piSdk';
 
@@ -52,6 +55,7 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
     setStatus('idle');
     setMessage(null);
     setQuote(null);
+    setActivePaymentUser(user?.uid ?? null);
     setBlockedByPending(isPayBlockedByPendingPayment());
     if (!user || !sessionToken) {
       setStatus('error');
@@ -159,12 +163,22 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
                 });
                 const data = (await res.json().catch(() => null)) as { approved?: boolean; error?: string } | null;
                 if (!res.ok || data?.approved !== true) {
+                  // Keep the pending record unless the server confirms the payment was canceled.
+                  await reconcilePendingPayment(paymentId, currentSession);
+                  setBlockedByPending(isPayBlockedByPendingPayment());
                   setStatus('error');
-                  setMessage(data?.error || 'Payment approval failed. Paid features stay locked.');
+                  setMessage(
+                    (data?.error || 'Payment approval failed. Paid features stay locked.') +
+                      ' Payment ID: ' +
+                      paymentId +
+                      '. If this payment was canceled, use Restore purchase on the Passes page to clear it.'
+                  );
                 }
               } catch {
+                await reconcilePendingPayment(paymentId, currentSession);
+                setBlockedByPending(isPayBlockedByPendingPayment());
                 setStatus('error');
-                setMessage('Payment approval failed. Paid features stay locked.');
+                setMessage('Payment approval failed. Paid features stay locked. Payment ID: ' + paymentId);
               }
             })();
           },
@@ -195,14 +209,24 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
             })();
           },
           onCancel: (paymentId) => {
-            if (paymentId) forgetPendingPayment(paymentId);
-            setBlockedByPending(isPayBlockedByPendingPayment());
-            setStatus('error');
-            setMessage('Payment canceled. Paid features stay locked.');
+            void (async () => {
+              if (paymentId) await reconcilePendingPayment(paymentId, currentSession);
+              setBlockedByPending(isPayBlockedByPendingPayment());
+              setStatus('error');
+              setMessage(
+                isPayBlockedByPendingPayment()
+                  ? 'Payment canceled in Pi Wallet, but the server has not confirmed it yet. Pay stays off until Restore purchase confirms the cancellation.'
+                  : 'Payment canceled. Paid features stay locked.'
+              );
+            })();
           },
           onError: (err) => {
-            setStatus('error');
-            setMessage(err?.message || 'Pi Wallet could not complete the payment. Paid features stay locked.');
+            void (async () => {
+              await reconcileCurrentPendingPayments(currentSession);
+              setBlockedByPending(isPayBlockedByPendingPayment());
+              setStatus('error');
+              setMessage(err?.message || 'Pi Wallet could not complete the payment. Paid features stay locked.');
+            })();
           },
         }
       );
