@@ -4,7 +4,10 @@ import {
   hasRestorablePayment,
   isPayBlockedByPendingPayment,
   loadPaymentNotice,
+  pendingPaymentIds,
+  pendingStorageFailed,
   restorePurchases,
+  setActivePaymentUser,
 } from '../utils/piSdk';
 
 export function PassesPage({
@@ -12,12 +15,14 @@ export function PassesPage({
   onCheckout,
   sessionToken,
   signedIn,
+  userId,
   onRestored,
 }: {
   unlocked: PegPaySku[];
   onCheckout: (sku: PegPaySku) => void;
   sessionToken: string | null;
   signedIn: boolean;
+  userId: string | null;
   onRestored: () => void;
 }) {
   const [prices, setPrices] = useState<Record<string, string>>({});
@@ -25,17 +30,23 @@ export function PassesPage({
   const [restorable, setRestorable] = useState(() => hasRestorablePayment());
   const [notice, setNotice] = useState<string | null>(() => loadPaymentNotice());
   const [restoring, setRestoring] = useState(false);
+  const [manualId, setManualId] = useState('');
+  const [pendingIds, setPendingIds] = useState(() => pendingPaymentIds());
+  const [storageIssue, setStorageIssue] = useState(() => pendingStorageFailed());
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   function refreshPaymentState() {
     setPayBlocked(isPayBlockedByPendingPayment());
     setRestorable(hasRestorablePayment());
     setNotice(loadPaymentNotice());
+    setPendingIds(pendingPaymentIds());
+    setStorageIssue(pendingStorageFailed());
   }
 
-  async function handleRestore() {
+  async function handleRestore(paymentId?: string) {
     setRestoring(true);
     try {
-      const result = await restorePurchases(sessionToken);
+      const result = await restorePurchases(sessionToken, paymentId);
       if (result.restored) onRestored();
       refreshPaymentState();
       setNotice(result.message);
@@ -43,6 +54,20 @@ export function PassesPage({
       setRestoring(false);
     }
   }
+
+  async function copyPaymentId(paymentId: string) {
+    try {
+      await navigator.clipboard.writeText(paymentId);
+      setCopiedId(paymentId);
+    } catch {
+      setCopiedId(null);
+    }
+  }
+
+  useEffect(() => {
+    setActivePaymentUser(userId);
+    refreshPaymentState();
+  }, [userId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -67,15 +92,66 @@ export function PassesPage({
         </p>
       </section>
 
-      {(notice || payBlocked || restorable) && (
+      <section className="rounded-3xl border border-[#D5E0D2] bg-white p-4">
+        <h2 className="text-lg font-bold">Restore a Pi payment</h2>
+        <p className="mt-1 text-sm leading-relaxed text-[#4E6356]">
+          Enter the Pi payment ID if this device lost it, or if you paid on another device. The server checks the payment with Pi and unlocks only the original payer.
+        </p>
+        <label className="mt-3 block text-xs font-bold text-[#1F4D3A]" htmlFor="manual-payment-id">
+          Pi payment ID
+        </label>
+        <input
+          id="manual-payment-id"
+          value={manualId}
+          onChange={(event) => setManualId(event.target.value)}
+          autoComplete="off"
+          spellCheck={false}
+          className="mt-1 min-h-[48px] w-full rounded-2xl border border-[#D5E0D2] bg-[#F4F7F1] px-3 text-sm"
+        />
+        <button
+          type="button"
+          disabled={restoring || !signedIn || !manualId.trim()}
+          onClick={() => void handleRestore(manualId)}
+          className="mt-3 inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl border border-[#1F4D3A] bg-white text-sm font-extrabold text-[#1F4D3A] disabled:opacity-60"
+        >
+          {restoring ? 'Restoring…' : 'Restore this payment ID'}
+        </button>
+        {!signedIn && <p className="mt-2 text-xs text-[#4E6356]">Sign in with Pi to restore a purchase.</p>}
+      </section>
+
+      {(notice || payBlocked || restorable || pendingIds.length > 0 || storageIssue) && (
         <section className="rounded-3xl border border-[#E7C7B4] bg-[#FFF8F4] p-4" aria-live="polite">
           <p className="text-sm leading-relaxed text-[#8A3E22]" role="status">
             {notice || 'A Pi payment is waiting. Pay stays off until it is finished, canceled, or restored.'}
           </p>
+          {storageIssue && (
+            <p className="mt-2 text-sm leading-relaxed text-[#8A3E22]">
+              This browser could not save the payment ID. Copy it now so you can restore the purchase later.
+            </p>
+          )}
+          {pendingIds.map((paymentId) => (
+            <div key={paymentId} className="mt-3 rounded-2xl border border-[#E7C7B4] bg-white p-3">
+              <p className="text-xs font-bold text-[#1F4D3A]">Payment ID</p>
+              <input
+                readOnly
+                value={paymentId}
+                aria-label="Copyable Pi payment ID"
+                onFocus={(event) => event.currentTarget.select()}
+                className="mt-1 min-h-[44px] w-full rounded-xl border border-[#D5E0D2] bg-[#F4F7F1] px-3 text-sm"
+              />
+              <button
+                type="button"
+                onClick={() => void copyPaymentId(paymentId)}
+                className="mt-2 inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[#1F4D3A] bg-white text-sm font-extrabold text-[#1F4D3A]"
+              >
+                {copiedId === paymentId ? 'Copied' : 'Copy payment ID'}
+              </button>
+            </div>
+          ))}
           {signedIn && (
             <button
               type="button"
-              onClick={handleRestore}
+              onClick={() => void handleRestore()}
               disabled={restoring}
               className="mt-3 inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl border border-[#1F4D3A] bg-white text-sm font-extrabold text-[#1F4D3A] disabled:opacity-60"
             >

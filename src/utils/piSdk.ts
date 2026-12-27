@@ -132,62 +132,131 @@ export interface PendingPayment {
   paymentId: string;
   txid: string;
   sku: string;
+  /** Pi uid of the account that started the payment. Empty means not yet bound to an account. */
+  uid: string;
   /** open: no transaction yet or still in the wallet. awaiting_restore: completed (or completion attempted) but not unlocked. */
   state: 'open' | 'awaiting_restore';
 }
+
+let memoryPending: PendingPayment[] | null = null;
+let memoryNotice: string | null | undefined;
+let storageFailed = false;
+let activeUid: string | null = null;
 
 function storage(): Storage | null {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return null;
     return window.localStorage;
   } catch {
+    storageFailed = true;
     return null;
   }
 }
 
-export function loadPendingPayments(): PendingPayment[] {
+function normalizePending(parsed: unknown): PendingPayment[] {
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .filter((item) => typeof item.paymentId === 'string' && item.paymentId)
+    .map((item) => ({
+      paymentId: String(item.paymentId),
+      txid: typeof item.txid === 'string' ? item.txid : '',
+      sku: typeof item.sku === 'string' ? item.sku : '',
+      uid: typeof item.uid === 'string' ? item.uid : '',
+      state: item.state === 'open' ? 'open' : 'awaiting_restore',
+    }));
+}
+
+function readStoredPending(): PendingPayment[] | null {
   const store = storage();
-  if (!store) return [];
+  if (!store) return null;
   try {
     const raw = store.getItem(PENDING_KEY);
-    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
-      .filter((item) => typeof item.paymentId === 'string' && item.paymentId)
-      .map((item) => ({
-        paymentId: String(item.paymentId),
-        txid: typeof item.txid === 'string' ? item.txid : '',
-        sku: typeof item.sku === 'string' ? item.sku : '',
-        state: item.state === 'open' ? 'open' : 'awaiting_restore',
-      }));
+    return normalizePending(raw ? (JSON.parse(raw) as unknown) : []);
   } catch {
-    return [];
+    storageFailed = true;
+    return null;
   }
+}
+
+function allPendingPayments(): PendingPayment[] {
+  const stored = readStoredPending();
+  if (storageFailed && memoryPending) return memoryPending.map((item) => ({ ...item }));
+  if (stored) return stored.map((item) => ({ ...item }));
+  if (memoryPending) return memoryPending.map((item) => ({ ...item }));
+  return [];
+}
+
+function belongsToActiveUser(item: PendingPayment): boolean {
+  if (!activeUid) return !item.uid;
+  return !item.uid || item.uid === activeUid;
+}
+
+function bindUnscoped(list: PendingPayment[]): PendingPayment[] {
+  if (!activeUid) return list;
+  return list.map((item) => (item.uid ? item : { ...item, uid: activeUid as string }));
+}
+
+export function resetPendingPaymentMemory(): void {
+  memoryPending = null;
+  memoryNotice = undefined;
+  storageFailed = false;
+  activeUid = null;
+}
+
+export function setActivePaymentUser(uid: string | null): void {
+  activeUid = uid && uid.trim() ? uid.trim() : null;
+  if (!activeUid) return;
+  const all = allPendingPayments();
+  if (all.some((item) => !item.uid)) writePendingPayments(bindUnscoped(all));
+}
+
+export function pendingStorageFailed(): boolean {
+  return storageFailed;
+}
+
+export function loadPendingPayments(): PendingPayment[] {
+  return bindUnscoped(allPendingPayments()).filter(belongsToActiveUser);
+}
+
+export function pendingPaymentIds(): string[] {
+  return loadPendingPayments().map((item) => item.paymentId);
 }
 
 function writePendingPayments(list: PendingPayment[]): void {
+  memoryPending = list.map((item) => ({ ...item }));
   const store = storage();
-  if (!store) return;
+  if (!store) {
+    storageFailed = true;
+    return;
+  }
   try {
     store.setItem(PENDING_KEY, JSON.stringify(list));
+    storageFailed = false;
   } catch {
-    // Storage unavailable. The server can still restore by payment id if the user retries in this session.
+    storageFailed = true;
   }
 }
 
-export function rememberPendingPayment(entry: PendingPayment): void {
+export function rememberPendingPayment(entry: Omit<PendingPayment, 'uid'> & { uid?: string }): void {
   if (!entry.paymentId) return;
-  const list = loadPendingPayments().filter((item) => item.paymentId !== entry.paymentId);
-  list.push(entry);
-  writePendingPayments(list);
+  const uid = (entry.uid || activeUid || '').trim();
+  const all = allPendingPayments().filter((item) => item.paymentId !== entry.paymentId);
+  all.push({
+    paymentId: entry.paymentId,
+    txid: entry.txid,
+    sku: entry.sku,
+    uid,
+    state: entry.state,
+  });
+  writePendingPayments(all);
 }
 
 export function forgetPendingPayment(paymentId: string): void {
-  writePendingPayments(loadPendingPayments().filter((item) => item.paymentId !== paymentId));
+  writePendingPayments(allPendingPayments().filter((item) => item.paymentId !== paymentId));
 }
 
-/** True while a Pi payment is open or a completed payment is still waiting to be restored. */
+/** True while this account has an open Pi payment or a completed payment still waiting to be restored. */
 export function isPayBlockedByPendingPayment(): boolean {
   return loadPendingPayments().length > 0;
 }
@@ -201,6 +270,7 @@ export function hasRestorablePayment(): boolean {
 }
 
 export function loadPaymentNotice(): string | null {
+  if (memoryNotice !== undefined) return memoryNotice;
   const store = storage();
   if (!store) return null;
   try {
@@ -212,13 +282,17 @@ export function loadPaymentNotice(): string | null {
 }
 
 export function savePaymentNotice(message: string | null): void {
+  memoryNotice = message && message.trim() ? message : null;
   const store = storage();
-  if (!store) return;
+  if (!store) {
+    storageFailed = true;
+    return;
+  }
   try {
     if (message) store.setItem(NOTICE_KEY, message);
     else store.removeItem(NOTICE_KEY);
   } catch {
-    // ignore
+    storageFailed = true;
   }
 }
 
@@ -261,13 +335,16 @@ export interface RestoreResult {
  * Restore purchases whose unlock was not saved (for example verification failed after the Pi payment was completed).
  * The server re-verifies each payment with Pi and only issues an unlock to the original payer.
  */
-export async function restorePurchases(sessionToken: string | null): Promise<RestoreResult> {
+export async function restorePurchases(sessionToken: string | null, paymentId?: string): Promise<RestoreResult> {
   if (!sessionToken) {
     return { restored: false, message: 'Sign in with Pi to restore your purchase.' };
   }
-  const pending = loadPendingPayments();
+  const manualId = typeof paymentId === 'string' ? paymentId.trim() : '';
+  const pending = manualId
+    ? [{ paymentId: manualId, txid: '', sku: '', uid: activeUid || '', state: 'awaiting_restore' as const }]
+    : loadPendingPayments();
   if (pending.length === 0) {
-    return { restored: false, message: 'No purchase is waiting to be restored on this device.' };
+    return { restored: false, message: 'No purchase is waiting to be restored on this device. Enter a Pi payment ID to restore on another device.' };
   }
   let restoredAny = false;
   let lastSku: string | undefined;
@@ -281,7 +358,7 @@ export async function restorePurchases(sessionToken: string | null): Promise<Res
         body: JSON.stringify({ paymentId: item.paymentId }),
       });
       const data = (await res.json().catch(() => null)) as
-        | { verified?: boolean; sku?: string; token?: string; reason?: string; open?: boolean }
+        | { verified?: boolean; sku?: string; token?: string; reason?: string; open?: boolean; cancelled?: boolean }
         | null;
       if (res.ok && data?.verified === true && typeof data.token === 'string' && data.token && typeof data.sku === 'string') {
         storeEntitlementToken(data.token);
@@ -289,6 +366,12 @@ export async function restorePurchases(sessionToken: string | null): Promise<Res
         restoredAny = true;
         lastSku = data.sku;
         lastToken = data.token;
+        continue;
+      }
+      if (data?.cancelled === true) {
+        // Server confirmed with Pi that this payment was canceled or never completed.
+        forgetPendingPayment(item.paymentId);
+        message = 'This Pi payment was canceled. You can pay again.';
         continue;
       }
       if (data?.open === true || res.status === 409) {
@@ -312,6 +395,43 @@ export async function restorePurchases(sessionToken: string | null): Promise<Res
   }
   savePaymentNotice(message);
   return { restored: false, message };
+}
+
+/**
+ * Ask the server whether a pending payment was canceled or never completed.
+ * Clears the local record only when the server confirms that. Completed payments stay until restored.
+ */
+export async function reconcilePendingPayment(paymentId: string, sessionToken: string | null): Promise<'cleared' | 'kept' | 'restored'> {
+  if (!paymentId || !sessionToken) return 'kept';
+  try {
+    const res = await fetch('/api/pegpay/restore', {
+      method: 'POST',
+      headers: authHeaders(sessionToken),
+      body: JSON.stringify({ paymentId }),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | { verified?: boolean; sku?: string; token?: string; cancelled?: boolean; open?: boolean }
+      | null;
+    if (res.ok && data?.verified === true && typeof data.token === 'string' && data.token) {
+      storeEntitlementToken(data.token);
+      forgetPendingPayment(paymentId);
+      savePaymentNotice(null);
+      return 'restored';
+    }
+    if (data?.cancelled === true) {
+      forgetPendingPayment(paymentId);
+      return 'cleared';
+    }
+    return 'kept';
+  } catch {
+    return 'kept';
+  }
+}
+
+export async function reconcileCurrentPendingPayments(sessionToken: string | null): Promise<void> {
+  for (const item of loadPendingPayments()) {
+    await reconcilePendingPayment(item.paymentId, sessionToken);
+  }
 }
 
 /**
