@@ -288,6 +288,7 @@ describe('worker fail-closed payments, signed quotes, sessions, and headers', ()
     PEGPAY: pegpayBinding,
     PI_API_KEY: 'pi-live-key-not-entitlement-secret',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+    PAID_UNLOCKS_ENABLED: 'true',
   };
 
   async function withMockFetch(
@@ -886,6 +887,7 @@ describe('restore purchase after a completed payment was not unlocked', () => {
     },
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+    PAID_UNLOCKS_ENABLED: 'true',
   };
 
   function memoryStorage() {
@@ -1235,6 +1237,7 @@ describe('pending payment recovery, storage failure, and per-user scope', () => 
     },
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+    PAID_UNLOCKS_ENABLED: 'true',
   };
 
   function memoryStorage(failWrites = false) {
@@ -1462,6 +1465,7 @@ describe('pending status checks, archived retries, and legacy records', () => {
     },
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+    PAID_UNLOCKS_ENABLED: 'true',
   };
   const unconfiguredEnv = {
     ASSETS: assets,
@@ -1680,6 +1684,7 @@ describe('payment IDs survive awaiting approval, other accounts, and Pi 404', ()
     },
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+    PAID_UNLOCKS_ENABLED: 'true',
   };
 
   type Stored = { paymentId: string; uid?: string; archived?: boolean };
@@ -1917,6 +1922,355 @@ describe('payment IDs survive awaiting approval, other accounts, and Pi 404', ()
         globalThis.fetch = orig;
       }
       assert.deepEqual(storedIds(store).map((r) => r.paymentId), ['pay_old_server']);
+    });
+  });
+});
+
+describe('server-side paid unlocks flag and archived payment recheck before new payment', () => {
+  const assets = {
+    fetch: async () => new Response('<!doctype html><html><body>ok</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+  };
+  const pegpay = {
+    fetch: async () => new Response(JSON.stringify({ piUsdRate: 0.05 }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  };
+  const secretsOnlyEnv = {
+    ASSETS: assets,
+    PEGPAY: pegpay,
+    PI_API_KEY: 'pi-test-key',
+    ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+  };
+  const enabledEnv = {
+    ...secretsOnlyEnv,
+    PAID_UNLOCKS_ENABLED: 'true',
+  };
+
+  async function withWindow<T>(fn: (store: Map<string, string>) => Promise<T>): Promise<T> {
+    const g = globalThis as unknown as { window?: unknown };
+    const prev = g.window;
+    const store = new Map<string, string>();
+    g.window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      } as Storage,
+    };
+    try {
+      return await fn(store);
+    } finally {
+      if (prev === undefined) delete g.window;
+      else g.window = prev;
+    }
+  }
+
+  function storedRecords(store: Map<string, string>): Array<{ paymentId: string; archived?: boolean; state?: string }> {
+    return JSON.parse(store.get('potcheck.pending.payments') || '[]') as Array<{
+      paymentId: string;
+      archived?: boolean;
+      state?: string;
+    }>;
+  }
+
+  async function withMockedPi(
+    env: Record<string, unknown>,
+    opts: {
+      users: Record<string, { uid: string; username: string }>;
+      payments: Record<string, Record<string, unknown>>;
+      cancelFails?: boolean;
+      status502?: boolean;
+      onCancel?: (paymentId: string) => void;
+    },
+    fn: () => Promise<void>
+  ) {
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://api.minepi.com/v2/me') {
+        const auth = String((init?.headers as Record<string, string>)?.Authorization || '');
+        const user = opts.users[auth.replace('Bearer ', '')];
+        return user
+          ? new Response(JSON.stringify(user), { status: 200, headers: { 'content-type': 'application/json' } })
+          : new Response('{}', { status: 401 });
+      }
+      const cancelMatch = url.match(/^https:\/\/api\.minepi\.com\/v2\/payments\/([^/]+)\/cancel$/);
+      if (cancelMatch && init?.method === 'POST') {
+        const pid = decodeURIComponent(cancelMatch[1]);
+        opts.onCancel?.(pid);
+        if (opts.cancelFails) {
+          return new Response('{}', { status: 502 });
+        }
+        const payment = opts.payments[pid];
+        if (!payment) return new Response('{}', { status: 404 });
+        payment.status = { ...(payment.status as Record<string, unknown>), cancelled: true };
+        return new Response(JSON.stringify(payment), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const payMatch = url.match(/^https:\/\/api\.minepi\.com\/v2\/payments\/([^/]+)$/);
+      if (payMatch) {
+        if (opts.status502) return new Response('{}', { status: 502 });
+        const payment = opts.payments[decodeURIComponent(payMatch[1])];
+        if (!payment) return new Response('{}', { status: 404 });
+        return new Response(JSON.stringify(payment), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('/api/')) {
+        return worker.fetch(new Request('https://potcheck.test' + url, init), env);
+      }
+      return new Response('unexpected ' + url, { status: 500 });
+    }) as typeof fetch;
+    try {
+      await fn();
+    } finally {
+      globalThis.fetch = orig;
+    }
+  }
+
+  async function sessionFor(accessToken: string, env: Record<string, unknown>): Promise<string> {
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/auth/pi', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accessToken }),
+      }),
+      env
+    );
+    const data = (await res.json()) as { sessionToken: string };
+    return data.sessionToken;
+  }
+
+  it('does not enable checkout or payment endpoints when both secrets are set without PAID_UNLOCKS_ENABLED=true', async () => {
+    const sdk = await import('../utils/piSdk.ts');
+    const disabledVariants = [
+      secretsOnlyEnv,
+      { ...secretsOnlyEnv, PAID_UNLOCKS_ENABLED: 'false' },
+      { ...secretsOnlyEnv, PAID_UNLOCKS_ENABLED: '1' },
+      { ...secretsOnlyEnv, PAID_UNLOCKS_ENABLED: '' },
+    ];
+
+    for (const disabledEnv of disabledVariants) {
+      const statusRes = await worker.fetch(new Request('https://potcheck.test/api/pegpay/checkout-status'), disabledEnv);
+      assert.equal(statusRes.status, 200);
+      const statusData = (await statusRes.json()) as { checkoutEnabled: boolean; paidUnlocksEnabled: boolean };
+      assert.equal(statusData.checkoutEnabled, false);
+      assert.equal(statusData.paidUnlocksEnabled, false);
+
+      await withMockedPi(disabledEnv, { users: { 'tok-payer': { uid: 'payer-1', username: 'alice' } }, payments: {} }, async () => {
+        assert.equal(await sdk.fetchCheckoutEnabled(), false);
+        const session = await sessionFor('tok-payer', disabledEnv);
+        const headers = { 'content-type': 'application/json', Authorization: 'Bearer ' + session };
+
+        // GET /api/pegpay/quote returns display price only, never a signed quoteToken
+        const getQuoteRes = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/quote?sku=home_shelf_pass', { headers: { Authorization: 'Bearer ' + session } }),
+          disabledEnv
+        );
+        assert.equal(getQuoteRes.status, 200);
+        const getQuoteData = (await getQuoteRes.json()) as { quoteToken?: string };
+        assert.equal(getQuoteData.quoteToken, undefined);
+
+        // All checkout & payment POST endpoints fail closed with 503
+        const postQuote = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/quote', { method: 'POST', headers, body: JSON.stringify({ sku: 'home_shelf_pass' }) }),
+          disabledEnv
+        );
+        assert.equal(postQuote.status, 503);
+
+        const approve = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/approve', { method: 'POST', headers, body: JSON.stringify({ paymentId: 'pay_1' }) }),
+          disabledEnv
+        );
+        assert.equal(approve.status, 503);
+
+        const complete = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/complete', { method: 'POST', headers, body: JSON.stringify({ paymentId: 'pay_1', txid: 'tx_1' }) }),
+          disabledEnv
+        );
+        assert.equal(complete.status, 503);
+
+        const verify = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', { method: 'POST', headers, body: JSON.stringify({ paymentId: 'pay_1', sku: 'home_shelf_pass' }) }),
+          disabledEnv
+        );
+        assert.equal(verify.status, 503);
+
+        const restore = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/restore', { method: 'POST', headers, body: JSON.stringify({ paymentId: 'pay_1' }) }),
+          disabledEnv
+        );
+        assert.equal(restore.status, 503);
+
+        const paymentStatus = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/payment-status', { method: 'POST', headers, body: JSON.stringify({ paymentId: 'pay_1' }) }),
+          disabledEnv
+        );
+        assert.equal(paymentStatus.status, 503);
+        const psData = (await paymentStatus.json()) as { clear: boolean };
+        assert.equal(psData.clear, false);
+
+        const cancel = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/cancel', { method: 'POST', headers, body: JSON.stringify({ paymentId: 'pay_1' }) }),
+          disabledEnv
+        );
+        assert.equal(cancel.status, 503);
+      });
+    }
+
+    // Only setting PAID_UNLOCKS_ENABLED=true alongside both secrets enables checkout
+    const enabledStatus = await worker.fetch(new Request('https://potcheck.test/api/pegpay/checkout-status'), enabledEnv);
+    assert.equal(((await enabledStatus.json()) as { checkoutEnabled: boolean }).checkoutEnabled, true);
+  });
+
+  it('prevents a second payment when an archived payment later completes', async () => {
+    const sdk = await import('../utils/piSdk.ts');
+    sdk.resetPendingPaymentMemory();
+    await withWindow(async (store) => {
+      const ledger: { users: Record<string, { uid: string; username: string }>; payments: Record<string, Record<string, unknown>> } = {
+        users: { 'tok-payer': { uid: 'payer-1', username: 'alice' } },
+        payments: {},
+      };
+      await withMockedPi(enabledEnv, ledger, async () => {
+        const session = await sessionFor('tok-payer', enabledEnv);
+        // Get a real signed quote so later completion can be restored & verified
+        const quoteRes = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/quote', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + session },
+            body: JSON.stringify({ sku: 'home_shelf_pass' }),
+          }),
+          enabledEnv
+        );
+        const quote = (await quoteRes.json()) as { piAmount: number; quoteToken: string };
+
+        // Step 1: payment starts awaiting approval and gets archived
+        ledger.payments.pay_archived_complete = {
+          identifier: 'pay_archived_complete',
+          user_uid: 'payer-1',
+          amount: quote.piAmount,
+          created_at: new Date().toISOString(),
+          metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteToken: quote.quoteToken },
+          status: { developer_approved: false, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: false },
+          transaction: null,
+        };
+        sdk.setActivePaymentUser('payer-1');
+        sdk.rememberPendingPayment({ paymentId: 'pay_archived_complete', txid: '', sku: 'home_shelf_pass', state: 'open' });
+        assert.equal(await sdk.reconcilePendingPayment('pay_archived_complete', session), 'kept');
+        assert.equal(storedRecords(store)[0]?.archived, true);
+        assert.equal(sdk.isPayBlockedByPendingPayment(), false);
+
+        // Step 2: the archived payment later completes on Pi
+        ledger.payments.pay_archived_complete.status = {
+          developer_approved: true,
+          transaction_verified: true,
+          developer_completed: true,
+          cancelled: false,
+          user_cancelled: false,
+        };
+        ledger.payments.pay_archived_complete.transaction = { txid: 'tx_later_done', verified: true };
+
+        // Step 3: before starting a new payment, rechecking detects completion and prevents a second payment (even with confirmation flag)
+        const preflight = await sdk.prepareForNewPayment(session, { allowUnpaidArchivedConfirmation: true });
+        assert.equal(preflight.allowed, false);
+        assert.equal(preflight.reason, 'already_completed');
+        assert.equal(preflight.restored, true);
+        assert.equal(preflight.sku, 'home_shelf_pass');
+        assert.ok(preflight.token);
+        assert.equal(JSON.parse(store.get('potcheck.entitlement.tokens') || '[]').length, 1);
+      });
+    });
+  });
+
+  it('cancels an archived awaiting-approval payment on the server before allowing a new payment, or warns if cancel fails', async () => {
+    const sdk = await import('../utils/piSdk.ts');
+    sdk.resetPendingPaymentMemory();
+    await withWindow(async (store) => {
+      let cancelCalls = 0;
+      const ledger: { users: Record<string, { uid: string; username: string }>; payments: Record<string, Record<string, unknown>> } = {
+        users: { 'tok-payer': { uid: 'payer-1', username: 'alice' } },
+        payments: {
+          pay_wait: {
+            identifier: 'pay_wait',
+            user_uid: 'payer-1',
+            status: { developer_approved: false, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: false },
+            transaction: null,
+          },
+        },
+      };
+
+      // Case A: cancel succeeds -> cleared and allowed
+      await withMockedPi(enabledEnv, { ...ledger, onCancel: () => { cancelCalls += 1; } }, async () => {
+        const session = await sessionFor('tok-payer', enabledEnv);
+        sdk.setActivePaymentUser('payer-1');
+        sdk.rememberPendingPayment({ paymentId: 'pay_wait', txid: '', sku: 'home_shelf_pass', state: 'open' });
+        await sdk.reconcilePendingPayment('pay_wait', session);
+        assert.equal(storedRecords(store)[0]?.archived, true);
+
+        const preflight = await sdk.prepareForNewPayment(session);
+        assert.equal(cancelCalls, 1);
+        assert.equal(preflight.allowed, true);
+        assert.equal(storedRecords(store).length, 0);
+      });
+
+      // Case B: cancel fails -> warns user clearly before allowing confirmation
+      sdk.resetPendingPaymentMemory();
+      ledger.payments.pay_wait2 = {
+        identifier: 'pay_wait2',
+        user_uid: 'payer-1',
+        status: { developer_approved: false, transaction_verified: false, developer_completed: false, cancelled: false, user_cancelled: false },
+        transaction: null,
+      };
+      await withMockedPi(enabledEnv, { ...ledger, cancelFails: true }, async () => {
+        const session = await sessionFor('tok-payer', enabledEnv);
+        sdk.setActivePaymentUser('payer-1');
+        sdk.rememberPendingPayment({ paymentId: 'pay_wait2', txid: '', sku: 'home_shelf_pass', state: 'open' });
+        await sdk.reconcilePendingPayment('pay_wait2', session);
+        assert.equal(storedRecords(store)[0]?.archived, true);
+
+        const firstCheck = await sdk.prepareForNewPayment(session);
+        assert.equal(firstCheck.allowed, false);
+        assert.equal(firstCheck.needsConfirmation, true);
+        assert.equal(firstCheck.reason, 'archived_unpaid_warning');
+        assert.equal(storedRecords(store)[0]?.paymentId, 'pay_wait2');
+
+        const confirmedCheck = await sdk.prepareForNewPayment(session, { allowUnpaidArchivedConfirmation: true });
+        assert.equal(confirmedCheck.allowed, true);
+      });
+    });
+  });
+
+  it('warns on archived 404 payments and fails closed when the server cannot verify archived payment status', async () => {
+    const sdk = await import('../utils/piSdk.ts');
+    sdk.resetPendingPaymentMemory();
+    await withWindow(async (store) => {
+      const users = { 'tok-payer': { uid: 'payer-1', username: 'alice' } };
+
+      // Archived 404 payment -> warns clearly until explicitly confirmed
+      await withMockedPi(enabledEnv, { users, payments: {} }, async () => {
+        const session = await sessionFor('tok-payer', enabledEnv);
+        sdk.setActivePaymentUser('payer-1');
+        sdk.rememberPendingPayment({ paymentId: 'pay_404', txid: '', sku: 'home_shelf_pass', state: 'open' });
+        await sdk.reconcilePendingPayment('pay_404', session);
+        assert.equal(storedRecords(store)[0]?.archived, true);
+
+        const warn = await sdk.prepareForNewPayment(session);
+        assert.equal(warn.allowed, false);
+        assert.equal(warn.needsConfirmation, true);
+        assert.equal(warn.reason, 'archived_unpaid_warning');
+
+        const confirmed = await sdk.prepareForNewPayment(session, { allowUnpaidArchivedConfirmation: true });
+        assert.equal(confirmed.allowed, true);
+        assert.equal(storedRecords(store)[0]?.paymentId, 'pay_404');
+      });
+
+      // Server cannot verify status (502) -> fails closed even if allowUnpaidArchivedConfirmation is true
+      await withMockedPi(enabledEnv, { users, payments: {}, status502: true }, async () => {
+        const session = await sessionFor('tok-payer', enabledEnv);
+        const failClosed = await sdk.prepareForNewPayment(session, { allowUnpaidArchivedConfirmation: true });
+        assert.equal(failClosed.allowed, false);
+        assert.equal(failClosed.reason, 'verification_failed');
+        assert.notEqual(failClosed.needsConfirmation, true);
+      });
     });
   });
 });

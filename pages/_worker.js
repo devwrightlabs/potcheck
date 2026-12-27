@@ -153,6 +153,25 @@ function piKey(env) {
   return env && typeof env.PI_API_KEY === 'string' ? env.PI_API_KEY.trim() : '';
 }
 
+function paidUnlocksEnabled(env) {
+  return Boolean(env && typeof env.PAID_UNLOCKS_ENABLED === 'string' && env.PAID_UNLOCKS_ENABLED.trim().toLowerCase() === 'true');
+}
+
+function paymentsConfigured(env) {
+  return Boolean(piKey(env) && entitlementSecret(env));
+}
+
+function checkoutActive(env) {
+  return paidUnlocksEnabled(env) && paymentsConfigured(env);
+}
+
+function checkoutDisabledReason(env) {
+  if (!paidUnlocksEnabled(env)) {
+    return 'Checkout is currently disabled until paid unlocks are enabled. Paid features stay locked.';
+  }
+  return 'Checkout is unavailable because payment verification is not configured. Paid features stay locked.';
+}
+
 async function hmacSign(secret, message) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -422,8 +441,8 @@ async function handleApprove(req, env) {
   const body = await readJsonBody(req);
   const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
   if (!paymentId) return json({ approved: false, error: 'Missing paymentId' }, 400);
-  if (!piKey(env) || !entitlementSecret(env)) {
-    return json({ approved: false, error: 'Payment approval unavailable' }, 503);
+  if (!checkoutActive(env)) {
+    return json({ approved: false, error: !paidUnlocksEnabled(env) ? checkoutDisabledReason(env) : 'Payment approval unavailable' }, 503);
   }
   const session = await readSession(env, req, body);
   if (!session) return json({ approved: false, error: 'Sign in with Pi before approving a payment.' }, 401);
@@ -452,8 +471,8 @@ async function handleComplete(req, env) {
   const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
   const txid = body && typeof body.txid === 'string' ? body.txid.trim() : '';
   if (!paymentId || !txid) return json({ completed: false, error: 'Missing paymentId or txid' }, 400);
-  if (!piKey(env) || !entitlementSecret(env)) {
-    return json({ completed: false, error: 'Payment completion unavailable' }, 503);
+  if (!checkoutActive(env)) {
+    return json({ completed: false, error: !paidUnlocksEnabled(env) ? checkoutDisabledReason(env) : 'Payment completion unavailable' }, 503);
   }
   const session = await readSession(env, req, body);
   if (!session) return json({ completed: false, error: 'Sign in with Pi before completing a payment.' }, 401);
@@ -484,8 +503,8 @@ async function handleVerify(req, env) {
   if (!paymentId || !Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, sku)) {
     return json({ verified: false, reason: 'Missing payment or unknown pass. Paid features stay locked.' }, 400);
   }
-  if (!piKey(env) || !entitlementSecret(env)) {
-    return json({ verified: false, reason: 'Payment verification is not configured. Paid features stay locked.' }, 503);
+  if (!checkoutActive(env)) {
+    return json({ verified: false, reason: checkoutDisabledReason(env) }, 503);
   }
   const session = await readSession(env, req, body);
   if (!session) {
@@ -532,8 +551,8 @@ async function handleRestore(req, env) {
   if (!paymentId) {
     return json({ verified: false, reason: 'Missing payment. Paid features stay locked.' }, 400);
   }
-  if (!piKey(env) || !entitlementSecret(env)) {
-    return json({ verified: false, reason: 'Payment verification is not configured. Paid features stay locked.' }, 503);
+  if (!checkoutActive(env)) {
+    return json({ verified: false, reason: checkoutDisabledReason(env) }, 503);
   }
   const session = await readSession(env, req, body);
   if (!session) {
@@ -627,16 +646,18 @@ async function handleEntitlement(req, env) {
 }
 
 
-function paymentsConfigured(env) {
-  return Boolean(piKey(env) && entitlementSecret(env));
-}
-
 async function handleCheckoutStatus(req, env) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return json({ checkoutEnabled: false }, 405);
-  const checkoutEnabled = paymentsConfigured(env);
+  const enabledFlag = paidUnlocksEnabled(env);
+  const checkoutEnabled = checkoutActive(env);
   return json({
     checkoutEnabled,
-    reason: checkoutEnabled ? null : 'Checkout is unavailable because payment verification is not configured.',
+    paidUnlocksEnabled: enabledFlag,
+    reason: checkoutEnabled
+      ? null
+      : !enabledFlag
+        ? 'Checkout is currently disabled until paid unlocks are enabled.'
+        : 'Checkout is unavailable because payment verification is not configured.',
   });
 }
 
@@ -654,13 +675,13 @@ async function handlePaymentStatus(req, env) {
   const body = await readJsonBody(req);
   const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
   if (!paymentId) return json({ status: 'unknown', clear: false, reason: 'Missing payment.' }, 400);
-  if (!paymentsConfigured(env)) {
+  if (!checkoutActive(env)) {
     return json(
       {
         status: 'unknown',
         clear: false,
         configured: false,
-        reason: 'Payment verification is not configured. Paid features stay locked.',
+        reason: checkoutDisabledReason(env),
       },
       503
     );
@@ -720,6 +741,107 @@ async function handlePaymentStatus(req, env) {
   }
 }
 
+/**
+ * Cancel an earlier unpaid Pi payment that is still awaiting approval before starting a new payment.
+ * Only cancels when Pi confirms the signed-in user is the payer and the payment is unpaid and unapproved.
+ */
+async function handleCancelPayment(req, env) {
+  if (req.method !== 'POST') return json({ cancelled: false, clear: false, error: 'Method not allowed' }, 405);
+  const body = await readJsonBody(req);
+  const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
+  if (!paymentId) return json({ cancelled: false, clear: false, error: 'Missing payment.' }, 400);
+  if (!checkoutActive(env)) {
+    return json({ cancelled: false, clear: false, error: checkoutDisabledReason(env) }, 503);
+  }
+  const session = await readSession(env, req, body);
+  if (!session) {
+    return json({ cancelled: false, clear: false, error: 'Sign in with Pi to cancel this payment.' }, 401);
+  }
+  try {
+    const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId), 'GET');
+    if (result.status === 404) {
+      return json({
+        cancelled: false,
+        status: 'nonexistent',
+        clear: false,
+        reason: 'Pi has no record of this payment right now.',
+      });
+    }
+    if (!result.ok || !result.data || typeof result.data !== 'object') {
+      return json({ cancelled: false, status: 'unknown', clear: false, reason: 'Could not verify this Pi payment.' }, 502);
+    }
+    const payment = result.data;
+    const payerUid = typeof payment.user_uid === 'string' ? payment.user_uid.trim() : '';
+    if (payerUid && payerUid !== session.uid) {
+      return json(
+        { cancelled: false, clear: false, payerMatches: false, reason: 'This payment belongs to a different Pi account.' },
+        403
+      );
+    }
+    if (!payerUid) {
+      return json({ cancelled: false, clear: false, reason: 'Could not confirm the payer of this Pi payment.' }, 409);
+    }
+    const st = payment.status && typeof payment.status === 'object' ? payment.status : {};
+    if (st.cancelled || st.user_cancelled) {
+      return json({
+        cancelled: true,
+        status: 'cancelled',
+        clear: true,
+        payerMatches: true,
+        reason: 'This Pi payment was already canceled.',
+      });
+    }
+    const tx = payment.transaction && typeof payment.transaction === 'object' ? payment.transaction : null;
+    const txid = tx && typeof tx.txid === 'string' ? tx.txid.trim() : '';
+    if (txid || st.transaction_verified === true || st.developer_completed === true) {
+      return json(
+        {
+          cancelled: false,
+          status: 'completed',
+          clear: false,
+          payerMatches: true,
+          reason: 'This Pi payment was already completed. Restore it instead of paying again.',
+        },
+        409
+      );
+    }
+    if (st.developer_approved === true) {
+      return json(
+        {
+          cancelled: false,
+          status: 'open',
+          clear: false,
+          payerMatches: true,
+          reason: 'This Pi payment is already approved and open in Pi Wallet.',
+        },
+        409
+      );
+    }
+    const cancelRes = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId) + '/cancel', 'POST');
+    if (!cancelRes.ok) {
+      return json(
+        {
+          cancelled: false,
+          status: 'awaiting_approval',
+          clear: false,
+          payerMatches: true,
+          reason: 'Could not cancel the earlier unpaid Pi payment.',
+        },
+        502
+      );
+    }
+    return json({
+      cancelled: true,
+      status: 'cancelled',
+      clear: true,
+      payerMatches: true,
+      reason: 'Earlier unpaid Pi payment was canceled.',
+    });
+  } catch {
+    return json({ cancelled: false, status: 'unknown', clear: false, reason: 'Could not cancel this Pi payment.' }, 502);
+  }
+}
+
 async function handleApi(req, url, env) {
   const p = normalizePath(url.pathname);
   const m = req.method;
@@ -765,8 +887,8 @@ async function handleApi(req, url, env) {
     const quote = buildQuote(sku, rateInfo, now);
 
     if (m === 'POST') {
-      if (!piKey(env) || !entitlementSecret(env)) {
-        return json({ error: 'Checkout is unavailable because payment verification is not configured. Paid features stay locked.' }, 503);
+      if (!checkoutActive(env)) {
+        return json({ error: checkoutDisabledReason(env) }, 503);
       }
       const session = await readSession(env, req, body, now);
       if (!session) {
@@ -777,10 +899,12 @@ async function handleApi(req, url, env) {
       return json({ ...quote, quoteToken });
     }
 
-    const session = await readSession(env, req, null, now);
-    if (session) {
-      const quoteToken = await issueSignedQuote(env, quote, session.uid, now);
-      if (quoteToken) return json({ ...quote, quoteToken });
+    if (checkoutActive(env)) {
+      const session = await readSession(env, req, null, now);
+      if (session) {
+        const quoteToken = await issueSignedQuote(env, quote, session.uid, now);
+        if (quoteToken) return json({ ...quote, quoteToken });
+      }
     }
     return json(quote);
   }
@@ -793,6 +917,7 @@ async function handleApi(req, url, env) {
   if (p === '/api/pegpay/restore') return handleRestore(req, env);
   if (p === '/api/pegpay/payment-status') return handlePaymentStatus(req, env);
   if (p === '/api/pegpay/checkout-status') return handleCheckoutStatus(req, env);
+  if (p === '/api/pegpay/cancel') return handleCancelPayment(req, env);
 
   return json({ error: 'API route not found' }, 404);
 }
