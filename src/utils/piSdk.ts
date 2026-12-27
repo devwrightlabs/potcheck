@@ -597,6 +597,273 @@ export async function reconcileCurrentPendingPayments(sessionToken: string | nul
   }
 }
 
+function unarchivePendingPayment(paymentId: string, state: 'open' | 'awaiting_restore'): void {
+  updatePending(paymentId, (item) => {
+    const next: PendingPayment = { ...item, state };
+    delete next.archived;
+    delete next.statusUnknown;
+    return next;
+  });
+}
+
+type CancelPaymentReport = {
+  cancelled?: boolean;
+  status?: string;
+  clear?: boolean;
+  payerMatches?: boolean;
+  reason?: string;
+  error?: string;
+};
+
+async function cancelUnpaidPayment(
+  paymentId: string,
+  sessionToken: string
+): Promise<{ http: number; data: CancelPaymentReport | null }> {
+  const res = await fetch('/api/pegpay/cancel', {
+    method: 'POST',
+    headers: authHeaders(sessionToken),
+    body: JSON.stringify({ paymentId }),
+  });
+  const data = (await res.json().catch(() => null)) as CancelPaymentReport | null;
+  return { http: res.status, data };
+}
+
+export interface PrePaymentCheckResult {
+  allowed: boolean;
+  reason?: 'open_payment' | 'unauthenticated' | 'already_completed' | 'verification_failed' | 'archived_unpaid_warning';
+  needsConfirmation?: boolean;
+  restored?: boolean;
+  sku?: string;
+  token?: string;
+  paymentId?: string;
+  message?: string;
+}
+
+/**
+ * Recheck all archived payments for the active user on the server before starting a new Pi payment.
+ * - Completed archived payment: un-archives it, attempts restore, and prevents a second payment.
+ * - Open archived payment: un-archives it and prevents a second payment.
+ * - Awaiting approval: attempts server-side cancel; if cancelled, clears it, otherwise warns the user clearly.
+ * - Nonexistent (Pi 404): warns the user clearly before allowing a new payment while keeping the ID archived.
+ * - Any server/network/unknown status error: fails closed and prevents starting a new payment.
+ */
+export async function prepareForNewPayment(
+  sessionToken: string | null,
+  opts?: { allowUnpaidArchivedConfirmation?: boolean }
+): Promise<PrePaymentCheckResult> {
+  if (isPayBlockedByPendingPayment()) {
+    return { allowed: false, reason: 'open_payment', message: OPEN_PAYMENT_MESSAGE };
+  }
+  const archived = loadPendingPayments().filter((item) => item.archived);
+  if (archived.length === 0) {
+    return { allowed: true };
+  }
+  if (!sessionToken) {
+    return {
+      allowed: false,
+      reason: 'unauthenticated',
+      message: 'Sign in with Pi so we can verify your earlier archived payment before starting a new one.',
+    };
+  }
+
+  const warnings: Array<{ paymentId: string; detail: string }> = [];
+
+  for (const item of archived) {
+    let checked: { http: number; data: PaymentStatusReport | null };
+    try {
+      checked = await readPaymentStatus(item.paymentId, sessionToken);
+    } catch {
+      markStatusUnknown(item.paymentId, true);
+      return {
+        allowed: false,
+        reason: 'verification_failed',
+        paymentId: item.paymentId,
+        message:
+          'Could not verify the status of earlier archived payment ' +
+          item.paymentId +
+          '. Pay is paused so you are not charged twice.',
+      };
+    }
+
+    if (checked.http === 403 || checked.data?.payerMatches === false) {
+      excludeActiveUserFromPending(item.paymentId);
+      continue;
+    }
+
+    const status = typeof checked.data?.status === 'string' ? checked.data.status : 'unknown';
+    if (checked.http !== 200 || status === 'unknown') {
+      markStatusUnknown(item.paymentId, true);
+      return {
+        allowed: false,
+        reason: 'verification_failed',
+        paymentId: item.paymentId,
+        message:
+          (checked.data?.reason || 'Could not verify the status of earlier archived payment ' + item.paymentId + '.') +
+          ' Pay is paused so you are not charged twice.',
+      };
+    }
+
+    applyPayerConfirmation(item.paymentId, checked.data);
+
+    if (status === 'completed') {
+      unarchivePendingPayment(item.paymentId, 'awaiting_restore');
+      const restored = await restorePurchases(sessionToken, item.paymentId);
+      if (restored.restored) {
+        return {
+          allowed: false,
+          reason: 'already_completed',
+          restored: true,
+          sku: restored.sku,
+          token: restored.token,
+          paymentId: item.paymentId,
+          message:
+            'Your earlier Pi payment (' +
+            item.paymentId +
+            ') already completed and your pass has been restored. You do not need to pay again.',
+        };
+      }
+      savePaymentNotice(RESTORE_AVAILABLE_MESSAGE);
+      return {
+        allowed: false,
+        reason: 'already_completed',
+        restored: false,
+        paymentId: item.paymentId,
+        message:
+          'Your earlier Pi payment (' +
+          item.paymentId +
+          ') was completed. Use Restore purchase on the Passes page instead of paying again.',
+      };
+    }
+
+    if (status === 'open') {
+      unarchivePendingPayment(item.paymentId, 'open');
+      savePaymentNotice(OPEN_PAYMENT_MESSAGE);
+      return {
+        allowed: false,
+        reason: 'open_payment',
+        paymentId: item.paymentId,
+        message: OPEN_PAYMENT_MESSAGE,
+      };
+    }
+
+    if (status === 'cancelled') {
+      if (mayDeletePending(checked.data)) {
+        forgetPendingPayment(item.paymentId);
+      }
+      continue;
+    }
+
+    if (status === 'awaiting_approval') {
+      try {
+        const cancelled = await cancelUnpaidPayment(item.paymentId, sessionToken);
+        if (cancelled.http === 503) {
+          return {
+            allowed: false,
+            reason: 'verification_failed',
+            paymentId: item.paymentId,
+            message: cancelled.data?.error || 'Checkout is currently disabled. Paid features stay locked.',
+          };
+        }
+        if (cancelled.http === 403 || cancelled.data?.payerMatches === false) {
+          excludeActiveUserFromPending(item.paymentId);
+          continue;
+        }
+        if (
+          cancelled.http === 200 &&
+          cancelled.data?.cancelled === true &&
+          cancelled.data?.clear === true &&
+          cancelled.data?.payerMatches === true
+        ) {
+          forgetPendingPayment(item.paymentId);
+          continue;
+        }
+        if (cancelled.http === 409 && cancelled.data?.status === 'completed') {
+          unarchivePendingPayment(item.paymentId, 'awaiting_restore');
+          const restored = await restorePurchases(sessionToken, item.paymentId);
+          if (restored.restored) {
+            return {
+              allowed: false,
+              reason: 'already_completed',
+              restored: true,
+              sku: restored.sku,
+              token: restored.token,
+              paymentId: item.paymentId,
+              message:
+                'Your earlier Pi payment (' +
+                item.paymentId +
+                ') already completed and your pass has been restored. You do not need to pay again.',
+            };
+          }
+          savePaymentNotice(RESTORE_AVAILABLE_MESSAGE);
+          return {
+            allowed: false,
+            reason: 'already_completed',
+            restored: false,
+            paymentId: item.paymentId,
+            message:
+              'Your earlier Pi payment (' +
+              item.paymentId +
+              ') was completed. Use Restore purchase on the Passes page instead of paying again.',
+          };
+        }
+        if (cancelled.http === 409 && cancelled.data?.status === 'open') {
+          unarchivePendingPayment(item.paymentId, 'open');
+          savePaymentNotice(OPEN_PAYMENT_MESSAGE);
+          return {
+            allowed: false,
+            reason: 'open_payment',
+            paymentId: item.paymentId,
+            message: OPEN_PAYMENT_MESSAGE,
+          };
+        }
+      } catch {
+        // Fall through to warning the user clearly below.
+      }
+      warnings.push({
+        paymentId: item.paymentId,
+        detail:
+          'Earlier unpaid payment ' +
+          item.paymentId +
+          ' is still awaiting approval and could not be canceled automatically.',
+      });
+      continue;
+    }
+
+    if (status === 'nonexistent') {
+      warnings.push({
+        paymentId: item.paymentId,
+        detail: 'Earlier archived payment ' + item.paymentId + ' is not found on Pi right now.',
+      });
+      continue;
+    }
+
+    markStatusUnknown(item.paymentId, true);
+    return {
+      allowed: false,
+      reason: 'verification_failed',
+      paymentId: item.paymentId,
+      message:
+        'Could not confirm the status of earlier archived payment ' +
+        item.paymentId +
+        '. Pay is paused so you are not charged twice.',
+    };
+  }
+
+  if (warnings.length > 0 && !opts?.allowUnpaidArchivedConfirmation) {
+    return {
+      allowed: false,
+      needsConfirmation: true,
+      reason: 'archived_unpaid_warning',
+      paymentId: warnings[0].paymentId,
+      message:
+        warnings.map((w) => w.detail).join(' ') +
+        ' If that earlier payment completes later, you can restore it on the Passes page. Confirm if you still want to start a new payment.',
+    };
+  }
+
+  return { allowed: true };
+}
+
 /**
  * Finish an incomplete Pi payment found during sign-in.
  * Uses the signed session. Never unlocks locally unless /api/pegpay/verify returns a verified token.

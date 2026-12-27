@@ -15,6 +15,7 @@ import {
   initPiSdk,
   fetchCheckoutEnabled,
   isPayBlockedByPendingPayment,
+  prepareForNewPayment,
   reconcileCurrentPendingPayments,
   reconcilePendingPayment,
   rememberPendingPayment,
@@ -47,8 +48,9 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
   const product = PEGPAY_PRODUCTS.find((p) => p.sku === sku) ?? null;
   const [quote, setQuote] = useState<PegPayQuote | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [status, setStatus] = useState<'idle' | 'paying' | 'error'>('idle');
+  const [status, setStatus] = useState<'idle' | 'checking' | 'paying' | 'error'>('idle');
   const [message, setMessage] = useState<string | null>(null);
+  const [archivedWarning, setArchivedWarning] = useState<string | null>(null);
   const [blockedByPending, setBlockedByPending] = useState(false);
   const [checkoutEnabled, setCheckoutEnabled] = useState(false);
 
@@ -56,6 +58,7 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
     if (!sku) return;
     setStatus('idle');
     setMessage(null);
+    setArchivedWarning(null);
     setQuote(null);
     setActivePaymentUser(user?.uid ?? null);
     setBlockedByPending(isPayBlockedByPendingPayment());
@@ -119,10 +122,10 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
     });
   }
 
-  function handlePay() {
+  async function handlePay(allowUnpaidArchivedConfirmation = false) {
     if (!checkoutEnabled) {
       setStatus('error');
-      setMessage('Checkout is unavailable because payment verification is not configured. Paid features stay locked.');
+      setMessage('Checkout is unavailable while paid unlocks are disabled. Paid features stay locked.');
       return;
     }
     if (isPayBlockedByPendingPayment()) {
@@ -131,11 +134,31 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
       setMessage(OPEN_PAYMENT_MESSAGE);
       return;
     }
-    if (!sku || !quote || !quote.quoteToken || !sessionToken || expired || status === 'paying') return;
+    if (!sku || !quote || !quote.quoteToken || !sessionToken || expired || status === 'paying' || status === 'checking') return;
     const Pi = (window as unknown as { Pi?: PiPaymentApi }).Pi;
     if (!Pi || typeof Pi.createPayment !== 'function') {
       setStatus('error');
       setMessage('Open PotCheck in Pi Browser to pay with Pi. Paid features stay locked until a payment is verified.');
+      return;
+    }
+    setStatus('checking');
+    setMessage(null);
+    setArchivedWarning(null);
+    const check = await prepareForNewPayment(sessionToken, { allowUnpaidArchivedConfirmation });
+    if (!check.allowed) {
+      setBlockedByPending(isPayBlockedByPendingPayment());
+      if (check.restored && check.sku && check.token) {
+        setStatus('idle');
+        onVerified({ sku: check.sku as PegPaySku, token: check.token, piPaid: quote.piFormatted });
+        return;
+      }
+      if (check.needsConfirmation) {
+        setStatus('idle');
+        setArchivedWarning(check.message || 'An earlier archived payment could not be canceled automatically.');
+        return;
+      }
+      setStatus('error');
+      setMessage(check.message || OPEN_PAYMENT_MESSAGE);
       return;
     }
     initPiSdk();
@@ -280,6 +303,19 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
           )}
         </div>
 
+        {archivedWarning && (
+          <div className="mt-3 rounded-2xl border border-[#E7C7B4] bg-[#FFF8F4] px-3 py-3 text-sm text-[#8A3E22]" role="alert">
+            <p>{archivedWarning}</p>
+            <button
+              type="button"
+              onClick={() => void handlePay(true)}
+              className="mt-2 inline-flex min-h-[44px] items-center rounded-xl bg-[#8A3E22] px-3 text-xs font-bold text-white"
+            >
+              Continue and start a new payment
+            </button>
+          </div>
+        )}
+
         {message && (
           <p className="mt-3 rounded-2xl border border-[#E7C7B4] bg-[#FFF8F4] px-3 py-3 text-sm text-[#8A3E22]" role="alert">
             {message}
@@ -288,20 +324,22 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
 
         <button
           type="button"
-          disabled={!checkoutEnabled || !quote || !quote.quoteToken || !sessionToken || expired || status === 'paying' || blockedByPending}
-          onClick={handlePay}
+          disabled={!checkoutEnabled || !quote || !quote.quoteToken || !sessionToken || expired || status === 'paying' || status === 'checking' || blockedByPending}
+          onClick={() => void handlePay(false)}
           className="mt-4 inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl bg-[#1F4D3A] px-5 text-sm font-extrabold text-white disabled:opacity-50"
         >
           <ShieldCheck className="h-5 w-5" aria-hidden="true" />
           {!checkoutEnabled
             ? 'Checkout unavailable'
-            : status === 'paying'
-              ? 'Waiting for verified payment…'
-              : quote
-                ? `Pay ${quote.piFormatted} with Pi`
-                : sessionToken
-                  ? 'Loading quote'
-                  : 'Sign in with Pi first'}
+            : status === 'checking'
+              ? 'Checking earlier payments…'
+              : status === 'paying'
+                ? 'Waiting for verified payment…'
+                : quote
+                  ? `Pay ${quote.piFormatted} with Pi`
+                  : sessionToken
+                    ? 'Loading quote'
+                    : 'Sign in with Pi first'}
         </button>
         <p className="mt-2.5 text-center text-xs text-[#4E6356]">Powered by PegPay</p>
       </div>
