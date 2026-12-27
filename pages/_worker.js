@@ -641,8 +641,12 @@ async function handleCheckoutStatus(req, env) {
 }
 
 /**
- * Report whether a pending Pi payment is cancelled, never approved, or nonexistent.
- * The client clears a pending record only for those three statuses.
+ * Report the status of a pending Pi payment.
+ * The client deletes a pending record only when Pi confirms the payment was cancelled
+ * and the signed-in account is the confirmed payer.
+ * A payment Pi does not know (404), and a payment that is not approved and has no
+ * transaction (which is also the state while approval is still pending), are archived
+ * instead, so the payment ID stays recoverable. Neither is ever cleared.
  * When verification is not configured, or Pi cannot be reached, the status is unknown.
  */
 async function handlePaymentStatus(req, env) {
@@ -668,7 +672,12 @@ async function handlePaymentStatus(req, env) {
   try {
     const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId), 'GET');
     if (result.status === 404) {
-      return json({ status: 'nonexistent', clear: true, reason: 'Pi has no record of this payment. You can pay again.' });
+      return json({
+        status: 'nonexistent',
+        clear: false,
+        archive: true,
+        reason: 'Pi has no record of this payment right now. The payment ID is kept so you can restore it later.',
+      });
     }
     if (!result.ok || !result.data || typeof result.data !== 'object') {
       return json({ status: 'unknown', clear: false, reason: 'Could not check this Pi payment. Paid features stay locked.' }, 502);
@@ -678,16 +687,28 @@ async function handlePaymentStatus(req, env) {
     const payer = payerUid ? { payerMatches: payerUid === session.uid } : {};
     const st = payment.status && typeof payment.status === 'object' ? payment.status : {};
     if (st.cancelled || st.user_cancelled) {
-      return json({ status: 'cancelled', clear: true, ...payer, reason: 'This Pi payment was canceled. You can pay again.' });
+      // Only the confirmed payer may have the saved record deleted.
+      const payerConfirmed = payerUid !== '' && payerUid === session.uid;
+      return json({
+        status: 'cancelled',
+        clear: payerConfirmed,
+        ...(payerConfirmed ? {} : { archive: true }),
+        ...payer,
+        reason: payerConfirmed
+          ? 'This Pi payment was canceled. You can pay again.'
+          : 'This Pi payment was canceled. The payment ID is kept until the payer is confirmed.',
+      });
     }
     const tx = payment.transaction && typeof payment.transaction === 'object' ? payment.transaction : null;
     const txid = tx && typeof tx.txid === 'string' ? tx.txid.trim() : '';
     if (st.developer_approved === false && !txid && st.transaction_verified !== true && st.developer_completed !== true) {
+      // This is also the state of a payment still waiting for approval, so never clear it.
       return json({
-        status: 'never_approved',
-        clear: true,
+        status: 'awaiting_approval',
+        clear: false,
+        archive: true,
         ...payer,
-        reason: 'This Pi payment was never approved. You can pay again.',
+        reason: 'This Pi payment is not approved yet. The payment ID is kept so you can restore it later.',
       });
     }
     if (!txid) {

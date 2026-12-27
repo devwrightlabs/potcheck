@@ -438,9 +438,25 @@ export async function restorePurchases(sessionToken: string | null, paymentId?: 
         continue;
       }
       if (data?.cancelled === true) {
-        // Server confirmed with Pi that this payment was canceled or never completed.
-        forgetPendingPayment(item.paymentId);
-        message = 'This Pi payment was canceled. You can pay again.';
+        // Restore does not say who paid, so confirm the payer through the status check before deleting.
+        try {
+          const checked = await readPaymentStatus(item.paymentId, sessionToken);
+          const status = typeof checked.data?.status === 'string' ? checked.data.status : 'unknown';
+          if (checked.http === 200 && mayDeletePending(checked.data)) {
+            forgetPendingPayment(item.paymentId);
+            message = 'This Pi payment was canceled. You can pay again.';
+            continue;
+          }
+          if (checked.http === 200 && shouldArchivePending(checked.data, status)) {
+            applyPayerConfirmation(item.paymentId, checked.data);
+            archiveKeptPending(item.paymentId);
+            message = 'This Pi payment was canceled. The payment ID is kept so you can restore it later.';
+            continue;
+          }
+        } catch {
+          // Keep the record when the payer cannot be confirmed.
+        }
+        message = 'This Pi payment was canceled. The payment ID is kept so you can restore it later.';
         continue;
       }
       if (res.status === 403) {
@@ -451,9 +467,15 @@ export async function restorePurchases(sessionToken: string | null, paymentId?: 
       try {
         const checked = await readPaymentStatus(item.paymentId, sessionToken);
         const status = typeof checked.data?.status === 'string' ? checked.data.status : 'unknown';
-        if (checked.http === 200 && checked.data?.clear === true && CLEARABLE_STATUSES.has(status)) {
+        if (checked.http === 200 && mayDeletePending(checked.data)) {
           forgetPendingPayment(item.paymentId);
-          message = checked.data.reason || 'This Pi payment was canceled. You can pay again.';
+          message = checked.data?.reason || 'This Pi payment was canceled. You can pay again.';
+          continue;
+        }
+        if (checked.http === 200 && shouldArchivePending(checked.data, status)) {
+          applyPayerConfirmation(item.paymentId, checked.data);
+          archiveKeptPending(item.paymentId);
+          message = checked.data?.reason || 'The payment ID is kept so you can restore it later.';
           continue;
         }
         if (checked.http === 200 && status !== 'unknown') {
@@ -486,11 +508,30 @@ export async function restorePurchases(sessionToken: string | null, paymentId?: 
 type PaymentStatusReport = {
   status?: string;
   clear?: boolean;
+  archive?: boolean;
   payerMatches?: boolean;
   reason?: string;
 };
 
-const CLEARABLE_STATUSES = new Set(['cancelled', 'never_approved', 'nonexistent']);
+/** Delete a saved record only when Pi confirmed cancellation and the signed-in account is the confirmed payer. */
+function mayDeletePending(data: PaymentStatusReport | null): boolean {
+  return Boolean(data && data.clear === true && data.status === 'cancelled' && data.payerMatches === true);
+}
+
+/** Statuses that must keep the payment ID: archive the record instead of deleting it. */
+function shouldArchivePending(data: PaymentStatusReport | null, status: string): boolean {
+  if (!data) return false;
+  if (data.archive === true) return true;
+  if (status === 'nonexistent' || status === 'never_approved' || status === 'awaiting_approval') return true;
+  // A clear signal without a confirmed payer (for example another account's legacy record) is archived, never deleted.
+  return data.clear === true && data.payerMatches !== true;
+}
+
+/** Archive a record the server says must be kept, so the payment ID stays available for restore. */
+function archiveKeptPending(paymentId: string): void {
+  markStatusUnknown(paymentId, true);
+  archivePendingPayment(paymentId);
+}
 
 async function readPaymentStatus(paymentId: string, sessionToken: string): Promise<{ http: number; data: PaymentStatusReport | null }> {
   const res = await fetch('/api/pegpay/payment-status', {
@@ -519,9 +560,14 @@ export async function reconcilePendingPayment(paymentId: string, sessionToken: s
   try {
     const { http, data } = await readPaymentStatus(paymentId, sessionToken);
     const status = typeof data?.status === 'string' ? data.status : 'unknown';
-    if (http === 200 && data?.clear === true && CLEARABLE_STATUSES.has(status)) {
+    if (http === 200 && mayDeletePending(data)) {
       forgetPendingPayment(paymentId);
       return 'cleared';
+    }
+    if (http === 200 && shouldArchivePending(data, status)) {
+      applyPayerConfirmation(paymentId, data);
+      archiveKeptPending(paymentId);
+      return 'kept';
     }
     if (http === 403) {
       excludeActiveUserFromPending(paymentId);
