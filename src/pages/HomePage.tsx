@@ -7,7 +7,7 @@ import { signInWithPi, type PiUser } from '../utils/piSdk';
 
 interface Props {
   user: PiUser | null;
-  onSignedIn: (user: PiUser) => void;
+  onSignedIn: (user: PiUser, sessionToken: string | null) => void;
 }
 
 export function HomePage({ user, onSignedIn }: Props) {
@@ -24,7 +24,7 @@ export function HomePage({ user, onSignedIn }: Props) {
     setAuthError(null);
     try {
       const res = await signInWithPi();
-      onSignedIn(res.user);
+      onSignedIn(res.user, res.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Pi sign-in did not finish.');
     } finally {

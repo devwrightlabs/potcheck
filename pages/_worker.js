@@ -2,8 +2,9 @@
 // - Serves built SPA via env.ASSETS with PiNet framing CSP (no X-Frame-Options)
 // - Emits X-Robots-Tag: noindex, nofollow ONLY on 404 responses
 // - PegPay quotes via PEGPAY Service Binding (pi-gateway)
-// - Server-side Pi sign-in verification via GET https://api.minepi.com/v2/me
-// - Paid unlocks only after a verified Pi payment; otherwise fail closed
+// - Server-side Pi sign-in verification via GET https://api.minepi.com/v2/me -> signed session
+// - HMAC-signed quotes bound to Pi user, SKU, exact Pi amount, and expiry
+// - Paid unlocks only after verifying Pi payment against the signed quote; fail closed without secrets
 
 const PINET_FRAME_ANCESTORS = "frame-ancestors 'self' https://*.pinet.com https://*.minepi.com";
 
@@ -14,8 +15,13 @@ const PEGPAY_SKUS = {
 
 const REFERENCE_PI_USD = 0.05703;
 const QUOTE_TTL_MS = 5 * 60 * 1000;
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const PEGPAY_TIMEOUT_MS = 4500;
 const ENTITLEMENT_TTL_MS = 400 * 24 * 60 * 60 * 1000;
+
+const DOMAIN_SESSION = 'potcheck:session:v1';
+const DOMAIN_QUOTE = 'potcheck:quote:v1';
+const DOMAIN_ENTITLEMENT = 'potcheck:entitlement:v1';
 
 const SPA_ROUTES = new Set(['/', '/shelf', '/today', '/trip', '/sitter', '/passes', '/support']);
 
@@ -55,6 +61,13 @@ function toPositiveNumber(v) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
 async function getPiUsdRate(env) {
   if (env && env.PEGPAY && typeof env.PEGPAY.fetch === 'function') {
     try {
@@ -69,7 +82,7 @@ async function getPiUsdRate(env) {
         if (rate) return { ratePiUsd: rate, rateSource: 'pegpay' };
       }
     } catch {
-      // fall through to honest reference rate
+      // fall through to public PegPay endpoint or reference rate
     }
   }
   try {
@@ -133,9 +146,11 @@ function b64urlToBytes(raw) {
 
 function entitlementSecret(env) {
   const dedicated = env && typeof env.ENTITLEMENT_SECRET === 'string' ? env.ENTITLEMENT_SECRET.trim() : '';
-  if (dedicated) return dedicated;
-  const pi = env && typeof env.PI_API_KEY === 'string' ? env.PI_API_KEY.trim() : '';
-  return pi || '';
+  return dedicated || '';
+}
+
+function piKey(env) {
+  return env && typeof env.PI_API_KEY === 'string' ? env.PI_API_KEY.trim() : '';
 }
 
 async function hmacSign(secret, message) {
@@ -145,38 +160,138 @@ async function hmacSign(secret, message) {
   return b64url(sig);
 }
 
-async function issueEntitlement(env, sku, paymentId) {
-  const secret = entitlementSecret(env);
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function signPayload(secret, domain, payload) {
   if (!secret) return null;
-  const payload = { sku, paymentId, exp: Date.now() + ENTITLEMENT_TTL_MS };
   const body = b64url(new TextEncoder().encode(JSON.stringify(payload)));
-  const sig = await hmacSign(secret, body);
+  const sig = await hmacSign(secret, domain + ':' + body);
   return body + '.' + sig;
 }
 
-async function readEntitlement(env, token) {
-  const secret = entitlementSecret(env);
-  if (!secret || typeof token !== 'string' || !token.includes('.')) return null;
-  const [body, sig] = token.split('.');
+async function verifySignedPayload(secret, domain, token) {
+  if (!secret || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
   if (!body || !sig) return null;
-  const expected = await hmacSign(secret, body);
-  if (expected.length !== sig.length) return null;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
-  if (diff !== 0) return null;
+  const expected = await hmacSign(secret, domain + ':' + body);
+  if (!constantTimeEqual(expected, sig)) return null;
   try {
     const jsonText = new TextDecoder().decode(b64urlToBytes(body));
     const payload = JSON.parse(jsonText);
-    if (!payload || !Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, payload.sku)) return null;
-    if (typeof payload.exp !== 'number' || payload.exp < Date.now()) return null;
-    return payload;
+    return payload && typeof payload === 'object' ? payload : null;
   } catch {
     return null;
   }
 }
 
-function piKey(env) {
-  return env && typeof env.PI_API_KEY === 'string' ? env.PI_API_KEY.trim() : '';
+async function issueSession(env, user, now = Date.now()) {
+  const secret = entitlementSecret(env);
+  if (!secret) return null;
+  const payload = {
+    typ: 'session',
+    uid: user.uid,
+    username: user.username,
+    iat: now,
+    exp: now + SESSION_TTL_MS,
+  };
+  return signPayload(secret, DOMAIN_SESSION, payload);
+}
+
+function extractBearerToken(req, body) {
+  const authHeader = req.headers.get('authorization') || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (match && match[1] && match[1].trim()) return match[1].trim();
+  if (body && typeof body.sessionToken === 'string' && body.sessionToken.trim()) {
+    return body.sessionToken.trim();
+  }
+  return '';
+}
+
+async function readSession(env, req, body = null, now = Date.now()) {
+  const secret = entitlementSecret(env);
+  if (!secret) return null;
+  const token = extractBearerToken(req, body);
+  if (!token) return null;
+  const payload = await verifySignedPayload(secret, DOMAIN_SESSION, token);
+  if (!payload || payload.typ !== 'session') return null;
+  if (typeof payload.uid !== 'string' || !payload.uid.trim()) return null;
+  if (typeof payload.username !== 'string' || !payload.username.trim()) return null;
+  if (typeof payload.exp !== 'number' || payload.exp <= now) return null;
+  return {
+    uid: payload.uid,
+    username: payload.username,
+    iat: typeof payload.iat === 'number' ? payload.iat : 0,
+    exp: payload.exp,
+  };
+}
+
+async function issueSignedQuote(env, quote, uid, now = Date.now()) {
+  const secret = entitlementSecret(env);
+  if (!secret) return null;
+  const payload = {
+    typ: 'quote',
+    quoteId: quote.quoteId,
+    sku: quote.sku,
+    piAmount: quote.piAmount,
+    uid,
+    iat: now,
+    exp: quote.expiresAtMs,
+  };
+  return signPayload(secret, DOMAIN_QUOTE, payload);
+}
+
+async function readSignedQuote(env, token) {
+  const secret = entitlementSecret(env);
+  if (!secret) return null;
+  const payload = await verifySignedPayload(secret, DOMAIN_QUOTE, token);
+  if (!payload || payload.typ !== 'quote') return null;
+  if (typeof payload.quoteId !== 'string' || !payload.quoteId.trim()) return null;
+  if (typeof payload.sku !== 'string' || !Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, payload.sku)) return null;
+  const piAmount = toPositiveNumber(payload.piAmount);
+  if (!piAmount) return null;
+  if (typeof payload.uid !== 'string' || !payload.uid.trim()) return null;
+  if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat) || payload.iat <= 0) return null;
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= payload.iat) return null;
+  return {
+    quoteId: payload.quoteId,
+    sku: payload.sku,
+    piAmount,
+    uid: payload.uid,
+    iat: payload.iat,
+    exp: payload.exp,
+  };
+}
+
+async function issueEntitlement(env, { sku, paymentId, uid, exp }) {
+  const secret = entitlementSecret(env);
+  if (!secret) return null;
+  const payload = {
+    typ: 'entitlement',
+    sku,
+    paymentId,
+    uid,
+    exp,
+  };
+  return signPayload(secret, DOMAIN_ENTITLEMENT, payload);
+}
+
+async function readEntitlement(env, token, now = Date.now()) {
+  const secret = entitlementSecret(env);
+  if (!secret) return null;
+  const payload = await verifySignedPayload(secret, DOMAIN_ENTITLEMENT, token);
+  if (!payload || payload.typ !== 'entitlement') return null;
+  if (!Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, payload.sku)) return null;
+  if (typeof payload.uid !== 'string' || !payload.uid.trim()) return null;
+  if (typeof payload.paymentId !== 'string' || !payload.paymentId.trim()) return null;
+  if (typeof payload.exp !== 'number' || payload.exp <= now) return null;
+  return payload;
 }
 
 async function piPlatform(env, path, method, body) {
@@ -196,21 +311,72 @@ async function piPlatform(env, path, method, body) {
   return { ok: res.ok, status: res.status, data };
 }
 
-function paymentLooksVerified(payment, sku, expectedPi) {
-  if (!payment || typeof payment !== 'object') return false;
+async function validatePaymentAgainstQuote(env, payment, session, opts = {}) {
+  const now = typeof opts.now === 'number' ? opts.now : Date.now();
+  if (!payment || typeof payment !== 'object') {
+    return { ok: false, status: 402, reason: 'Payment details were not found.' };
+  }
+  if (opts.paymentId && typeof payment.identifier === 'string' && payment.identifier && payment.identifier !== opts.paymentId) {
+    return { ok: false, status: 402, reason: 'Payment identifier mismatch.' };
+  }
   const status = payment.status && typeof payment.status === 'object' ? payment.status : {};
-  if (status.cancelled || status.user_cancelled) return false;
-  const verified = status.transaction_verified === true || status.developer_completed === true;
-  if (!verified) return false;
+  if (status.cancelled || status.user_cancelled) {
+    return { ok: false, status: 402, reason: 'Payment was canceled.' };
+  }
+  if (opts.requireVerified) {
+    const verified = status.transaction_verified === true || status.developer_completed === true;
+    if (!verified) {
+      return { ok: false, status: 402, reason: 'Payment was not verified on Pi.' };
+    }
+  }
+
+  const payerUid = typeof payment.user_uid === 'string' ? payment.user_uid.trim() : '';
+  if (!payerUid || payerUid !== session.uid) {
+    return { ok: false, status: 403, reason: 'Payment does not belong to the signed-in Pi account.' };
+  }
+
+  const metadata = payment.metadata && typeof payment.metadata === 'object' ? payment.metadata : null;
+  const metaSku = metadata && typeof metadata.sku === 'string' ? metadata.sku.trim() : '';
+  if (!metaSku || !Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, metaSku)) {
+    return { ok: false, status: 402, reason: 'Payment is missing a valid pass SKU.' };
+  }
+  if (opts.expectedSku && metaSku !== opts.expectedSku) {
+    return { ok: false, status: 402, reason: 'Payment SKU does not match the requested pass.' };
+  }
+
+  const quoteToken = metadata && typeof metadata.quoteToken === 'string' ? metadata.quoteToken.trim() : '';
+  if (!quoteToken) {
+    return { ok: false, status: 402, reason: 'Payment is missing a signed PegPay quote.' };
+  }
+  const quote = await readSignedQuote(env, quoteToken);
+  if (!quote) {
+    return { ok: false, status: 402, reason: 'Payment quote signature is invalid.' };
+  }
+  if (quote.uid !== session.uid || quote.uid !== payerUid) {
+    return { ok: false, status: 403, reason: 'Payment quote does not belong to the signed-in Pi account.' };
+  }
+  if (quote.sku !== metaSku) {
+    return { ok: false, status: 402, reason: 'Payment quote SKU does not match payment metadata.' };
+  }
+  if (metadata && typeof metadata.quoteId === 'string' && metadata.quoteId && metadata.quoteId !== quote.quoteId) {
+    return { ok: false, status: 402, reason: 'Payment quote ID mismatch.' };
+  }
+
+  const createdMs = parseTimestampMs(payment.created_at);
+  const quoteActive = quote.exp >= now || (opts.allowCreatedBeforeExpiry && createdMs !== null && createdMs <= quote.exp);
+  if (!quoteActive) {
+    return { ok: false, status: 402, reason: 'Payment quote has expired. Please refresh your quote.' };
+  }
+
   const amount = toPositiveNumber(payment.amount);
-  if (!amount) return false;
-  if (expectedPi && amount + 1e-6 < expectedPi * 0.98) return false;
-  const metaSku = payment.metadata && typeof payment.metadata === 'object' ? payment.metadata.sku : null;
-  if (metaSku && metaSku !== sku) return false;
-  return true;
+  if (!amount || Math.abs(amount - quote.piAmount) >= 1e-6) {
+    return { ok: false, status: 402, reason: 'Payment amount does not match the signed quote.' };
+  }
+
+  return { ok: true, quote, sku: quote.sku, paymentCreatedMs: createdMs };
 }
 
-async function handleAuthPi(req) {
+async function handleAuthPi(req, env) {
   if (req.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
   const body = await readJsonBody(req);
   if (body && (body.email || body.password || body.gmail)) {
@@ -218,6 +384,9 @@ async function handleAuthPi(req) {
   }
   const accessToken = body && typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
   if (!accessToken) return json({ error: 'Missing Pi accessToken' }, 400);
+  if (!entitlementSecret(env)) {
+    return json({ verified: false, error: 'Session signing is not configured.' }, 503);
+  }
 
   let res;
   try {
@@ -235,7 +404,11 @@ async function handleAuthPi(req) {
   const uid = data && typeof data.uid === 'string' ? data.uid.trim() : '';
   const username = data && typeof data.username === 'string' ? data.username.trim() : '';
   if (!uid || !username) return json({ error: 'Pi Platform response missing uid or username' }, 502);
-  return json({ verified: true, user: { uid, username } }, 200);
+
+  const now = Date.now();
+  const sessionToken = await issueSession(env, { uid, username }, now);
+  if (!sessionToken) return json({ verified: false, error: 'Session signing is not configured.' }, 503);
+  return json({ verified: true, user: { uid, username }, sessionToken, expiresAtMs: now + SESSION_TTL_MS }, 200);
 }
 
 async function handleApprove(req, env) {
@@ -243,8 +416,22 @@ async function handleApprove(req, env) {
   const body = await readJsonBody(req);
   const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
   if (!paymentId) return json({ approved: false, error: 'Missing paymentId' }, 400);
-  if (!piKey(env)) return json({ approved: false, error: 'Payment approval unavailable' }, 503);
+  if (!piKey(env) || !entitlementSecret(env)) {
+    return json({ approved: false, error: 'Payment approval unavailable' }, 503);
+  }
+  const session = await readSession(env, req, body);
+  if (!session) return json({ approved: false, error: 'Sign in with Pi before approving a payment.' }, 401);
+
   try {
+    const paymentRes = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId), 'GET');
+    if (!paymentRes.ok) return json({ approved: false, error: 'Could not load Pi payment for approval.' }, 502);
+    const check = await validatePaymentAgainstQuote(env, paymentRes.data, session, {
+      paymentId,
+      allowCreatedBeforeExpiry: false,
+      requireVerified: false,
+    });
+    if (!check.ok) return json({ approved: false, error: check.reason }, check.status);
+
     const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId) + '/approve', 'POST');
     if (!result.ok) return json({ approved: false, error: 'Pi payment approval failed' }, 502);
     return json({ approved: true });
@@ -259,8 +446,22 @@ async function handleComplete(req, env) {
   const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
   const txid = body && typeof body.txid === 'string' ? body.txid.trim() : '';
   if (!paymentId || !txid) return json({ completed: false, error: 'Missing paymentId or txid' }, 400);
-  if (!piKey(env)) return json({ completed: false, error: 'Payment completion unavailable' }, 503);
+  if (!piKey(env) || !entitlementSecret(env)) {
+    return json({ completed: false, error: 'Payment completion unavailable' }, 503);
+  }
+  const session = await readSession(env, req, body);
+  if (!session) return json({ completed: false, error: 'Sign in with Pi before completing a payment.' }, 401);
+
   try {
+    const paymentRes = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId), 'GET');
+    if (!paymentRes.ok) return json({ completed: false, error: 'Could not load Pi payment for completion.' }, 502);
+    const check = await validatePaymentAgainstQuote(env, paymentRes.data, session, {
+      paymentId,
+      allowCreatedBeforeExpiry: true,
+      requireVerified: false,
+    });
+    if (!check.ok) return json({ completed: false, error: check.reason }, check.status);
+
     const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId) + '/complete', 'POST', { txid });
     if (!result.ok) return json({ completed: false, error: 'Pi payment completion failed' }, 502);
     return json({ completed: true });
@@ -274,36 +475,68 @@ async function handleVerify(req, env) {
   const body = await readJsonBody(req);
   const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
   const sku = body && typeof body.sku === 'string' ? body.sku : '';
-  const piAmount = body ? toPositiveNumber(body.piAmount) : null;
   if (!paymentId || !Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, sku)) {
     return json({ verified: false, reason: 'Missing payment or unknown pass. Paid features stay locked.' }, 400);
   }
-  if (!piKey(env)) {
+  if (!piKey(env) || !entitlementSecret(env)) {
     return json({ verified: false, reason: 'Payment verification is not configured. Paid features stay locked.' }, 503);
+  }
+  const session = await readSession(env, req, body);
+  if (!session) {
+    return json({ verified: false, reason: 'Sign in with Pi to verify your payment. Paid features stay locked.' }, 401);
   }
   try {
     const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId), 'GET');
-    if (!result.ok || !paymentLooksVerified(result.data, sku, piAmount)) {
+    if (!result.ok) {
       return json({ verified: false, reason: 'Payment was not verified. Paid features stay locked.' }, 402);
     }
-    const token = await issueEntitlement(env, sku, paymentId);
+    const now = Date.now();
+    const check = await validatePaymentAgainstQuote(env, result.data, session, {
+      paymentId,
+      expectedSku: sku,
+      allowCreatedBeforeExpiry: true,
+      requireVerified: true,
+      now,
+    });
+    if (!check.ok) {
+      return json({ verified: false, reason: check.reason + ' Paid features stay locked.' }, check.status);
+    }
+
+    // Preserve the original expiry deterministically when the same user retries verification.
+    const baseMs = check.paymentCreatedMs ?? check.quote.iat;
+    const exp = baseMs + ENTITLEMENT_TTL_MS;
+    if (exp <= now) {
+      return json({ verified: false, reason: 'This pass has expired. Paid features stay locked.' }, 402);
+    }
+
+    const token = await issueEntitlement(env, { sku, paymentId, uid: session.uid, exp });
     if (!token) {
       return json({ verified: false, reason: 'Could not issue a verified unlock. Paid features stay locked.' }, 503);
     }
-    return json({ verified: true, sku, token, attribution: 'Powered by PegPay', custody: 'non-custodial' });
+    return json({ verified: true, sku, token, exp, attribution: 'Powered by PegPay', custody: 'non-custodial' });
   } catch {
     return json({ verified: false, reason: 'Payment verification failed. Paid features stay locked.' }, 502);
   }
 }
 
 async function handleEntitlement(req, env) {
-  if (req.method !== 'POST') return json({ skus: [] }, 405);
+  if (req.method !== 'POST') return json({ skus: [], verified: false }, 405);
   const body = await readJsonBody(req);
+  if (!entitlementSecret(env)) {
+    return json({ skus: [], verified: false }, 503);
+  }
+  const session = await readSession(env, req, body);
+  if (!session) {
+    return json({ skus: [], verified: false }, 401);
+  }
   const tokens = body && Array.isArray(body.tokens) ? body.tokens : [];
   const skus = [];
+  const now = Date.now();
   for (const token of tokens) {
-    const payload = await readEntitlement(env, token);
-    if (payload && !skus.includes(payload.sku)) skus.push(payload.sku);
+    const payload = await readEntitlement(env, token, now);
+    if (payload && payload.uid === session.uid && !skus.includes(payload.sku)) {
+      skus.push(payload.sku);
+    }
   }
   return json({ skus, verified: skus.length > 0 });
 }
@@ -338,19 +571,42 @@ async function handleApi(req, url, env) {
   if (p === '/api/pegpay/quote') {
     if (m !== 'GET' && m !== 'HEAD' && m !== 'POST') return json({ error: 'Method not allowed' }, 405);
     let sku = url.searchParams.get('sku') || '';
+    let body = null;
     if (m === 'POST') {
-      const body = await readJsonBody(req);
+      body = await readJsonBody(req);
       if (body && typeof body.sku === 'string') sku = body.sku;
     }
     if (!sku) sku = 'home_shelf_pass';
     if (!Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, sku)) {
       return json({ error: 'Unknown SKU', skus: Object.keys(PEGPAY_SKUS) }, 400);
     }
+
     const rateInfo = await getPiUsdRate(env);
-    return json(buildQuote(sku, rateInfo, Date.now()));
+    const now = Date.now();
+    const quote = buildQuote(sku, rateInfo, now);
+
+    if (m === 'POST') {
+      if (!entitlementSecret(env)) {
+        return json({ error: 'Signed quotes are not configured.' }, 503);
+      }
+      const session = await readSession(env, req, body, now);
+      if (!session) {
+        return json({ error: 'Sign in with Pi to start checkout.' }, 401);
+      }
+      const quoteToken = await issueSignedQuote(env, quote, session.uid, now);
+      if (!quoteToken) return json({ error: 'Signed quotes are not configured.' }, 503);
+      return json({ ...quote, quoteToken });
+    }
+
+    const session = await readSession(env, req, null, now);
+    if (session) {
+      const quoteToken = await issueSignedQuote(env, quote, session.uid, now);
+      if (quoteToken) return json({ ...quote, quoteToken });
+    }
+    return json(quote);
   }
 
-  if (p === '/api/auth/pi') return handleAuthPi(req);
+  if (p === '/api/auth/pi') return handleAuthPi(req, env);
   if (p === '/api/pegpay/approve') return handleApprove(req, env);
   if (p === '/api/pegpay/complete') return handleComplete(req, env);
   if (p === '/api/pegpay/verify') return handleVerify(req, env);

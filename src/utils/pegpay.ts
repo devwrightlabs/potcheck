@@ -48,6 +48,7 @@ export interface PegPayQuote {
   ratePiUsd: number;
   expiresAtMs: number;
   rateSource: 'pegpay' | 'reference';
+  quoteToken?: string;
 }
 
 export function usdCentsToPi(usdCents: number, ratePiUsd = REFERENCE_PI_USD): number {
@@ -100,9 +101,59 @@ export async function fetchPegPayQuote(sku: PegPaySku): Promise<PegPayQuote> {
           ? data.expiresAtMs
           : local.expiresAtMs,
       rateSource: data.rateSource === 'pegpay' ? 'pegpay' : 'reference',
+      quoteToken: typeof data.quoteToken === 'string' && data.quoteToken ? data.quoteToken : undefined,
     };
   } catch {
     return local;
+  }
+}
+
+export async function fetchSignedPegPayQuote(
+  sku: PegPaySku,
+  sessionToken: string
+): Promise<{ quote: PegPayQuote | null; error?: string }> {
+  if (!sessionToken) {
+    return { quote: null, error: 'Sign in with Pi before starting checkout.' };
+  }
+  try {
+    const res = await fetch('/api/pegpay/quote', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({ sku }),
+      signal: AbortSignal.timeout(4500),
+    });
+    const data = (await res.json().catch(() => null)) as (Partial<PegPayQuote> & { error?: string }) | null;
+    if (!res.ok || !data || typeof data.quoteToken !== 'string' || !data.quoteToken) {
+      return {
+        quote: null,
+        error: data?.error || 'Signed checkout quote is unavailable. Paid features stay locked.',
+      };
+    }
+    const piAmount = typeof data.piAmount === 'number' ? data.piAmount : Number(data.piAmount);
+    if (!Number.isFinite(piAmount) || piAmount <= 0 || typeof data.quoteId !== 'string') {
+      return { quote: null, error: 'Signed checkout quote was invalid.' };
+    }
+    return {
+      quote: {
+        quoteId: data.quoteId,
+        sku,
+        piAmount,
+        piFormatted: `${piAmount.toFixed(2)} PI`,
+        ratePiUsd: typeof data.ratePiUsd === 'number' && data.ratePiUsd > 0 ? data.ratePiUsd : REFERENCE_PI_USD,
+        expiresAtMs:
+          typeof data.expiresAtMs === 'number' && data.expiresAtMs > Date.now()
+            ? data.expiresAtMs
+            : Date.now() + 5 * 60 * 1000,
+        rateSource: data.rateSource === 'pegpay' ? 'pegpay' : 'reference',
+        quoteToken: data.quoteToken,
+      },
+    };
+  } catch {
+    return { quote: null, error: 'Could not reach PegPay quote service. Paid features stay locked.' };
   }
 }
 
@@ -110,38 +161,50 @@ export interface VerifiedUnlock {
   verified: boolean;
   sku?: PegPaySku;
   token?: string;
+  exp?: number;
   reason?: string;
 }
 
-/** Ask the worker to verify a Pi payment. Anything other than verified:true stays locked. */
+/** Ask the worker to verify a Pi payment against its signed quote. Anything other than verified:true stays locked. */
 export async function verifyPaymentForUnlock(input: {
   paymentId: string;
   txid?: string;
   sku: PegPaySku;
-  piAmount: number;
+  sessionToken: string;
 }): Promise<VerifiedUnlock> {
+  if (!input.sessionToken) {
+    return { verified: false, reason: 'Sign in with Pi to verify your payment. Paid features stay locked.' };
+  }
   try {
     const res = await fetch('/api/pegpay/verify', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(input),
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${input.sessionToken}`,
+      },
+      body: JSON.stringify({ paymentId: input.paymentId, txid: input.txid, sku: input.sku }),
     });
     const data = (await res.json().catch(() => null)) as VerifiedUnlock | null;
     if (!res.ok || !data || data.verified !== true || !data.token || data.sku !== input.sku) {
       return { verified: false, reason: data?.reason || 'Payment was not verified. Paid features stay locked.' };
     }
-    return { verified: true, sku: data.sku, token: data.token };
+    return { verified: true, sku: data.sku, token: data.token, exp: data.exp };
   } catch {
     return { verified: false, reason: 'Payment verification is unavailable. Paid features stay locked.' };
   }
 }
 
-export async function checkEntitlementTokens(tokens: string[]): Promise<PegPaySku[]> {
-  if (tokens.length === 0) return [];
+export async function checkEntitlementTokens(tokens: string[], sessionToken: string | null): Promise<PegPaySku[]> {
+  if (!sessionToken || tokens.length === 0) return [];
   try {
     const res = await fetch('/api/pegpay/entitlement', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
       body: JSON.stringify({ tokens }),
     });
     if (!res.ok) return [];

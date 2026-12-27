@@ -8,6 +8,11 @@ export interface PiUser {
   username: string;
 }
 
+export interface VerifiedPiAuth {
+  user: PiUser;
+  sessionToken: string | null;
+}
+
 export interface SandboxDetectContext {
   hostname?: string;
   referrer?: string;
@@ -64,7 +69,7 @@ export function initPiSdk(): boolean {
   return true;
 }
 
-export async function signInWithPi(): Promise<{ user: PiUser; accessToken: string }> {
+export async function signInWithPi(): Promise<{ user: PiUser; accessToken: string; sessionToken: string | null }> {
   const Pi =
     typeof window !== 'undefined'
       ? (window as unknown as {
@@ -93,23 +98,24 @@ export async function signInWithPi(): Promise<{ user: PiUser; accessToken: strin
       }, 12000);
     }),
   ]);
-  // Server-side verification: the Pages Worker checks the token with Pi Platform GET /v2/me.
+  // Server-side verification: the Pages Worker checks the token with Pi Platform GET /v2/me and issues a signed session.
   const verified = await verifyPiAccessToken(auth.accessToken);
   return {
-    user: verified ?? {
+    user: verified?.user ?? {
       uid: auth.user.uid,
       username: auth.user.username,
     },
     accessToken: auth.accessToken,
+    sessionToken: verified?.sessionToken ?? null,
   };
 }
 
 /**
- * POST the Pi accessToken to /api/auth/pi for server-side verification.
- * Returns the verified user, or null when the endpoint is unavailable (plain vite dev).
- * Throws when the server rejects the token (401) or verification fails (502).
+ * POST the Pi accessToken to /api/auth/pi for server-side verification and a signed session token.
+ * Returns null only when the endpoint is unavailable (plain vite dev).
+ * Throws when the server rejects the token (401), is unconfigured (503), or verification fails (502).
  */
-export async function verifyPiAccessToken(accessToken: string): Promise<PiUser | null> {
+export async function verifyPiAccessToken(accessToken: string): Promise<VerifiedPiAuth | null> {
   let res: Response;
   try {
     res = await fetch('/api/auth/pi', {
@@ -122,10 +128,13 @@ export async function verifyPiAccessToken(accessToken: string): Promise<PiUser |
   }
   if (res.status === 404 || res.status === 405) return null;
   const data = (await res.json().catch(() => null)) as
-    | { verified?: boolean; user?: { uid?: string; username?: string } }
+    | { verified?: boolean; user?: { uid?: string; username?: string }; sessionToken?: string; error?: string }
     | null;
-  if (res.ok && data?.verified && data.user?.uid && data.user?.username) {
-    return { uid: data.user.uid, username: data.user.username };
+  if (res.ok && data?.verified && data.user?.uid && data.user?.username && typeof data.sessionToken === 'string' && data.sessionToken) {
+    return {
+      user: { uid: data.user.uid, username: data.user.username },
+      sessionToken: data.sessionToken,
+    };
   }
-  throw new Error('We could not verify your Pi sign-in. Please try signing in with Pi again.');
+  throw new Error(data?.error || 'We could not verify your Pi sign-in. Please try signing in with Pi again.');
 }

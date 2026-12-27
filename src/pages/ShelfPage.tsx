@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import {
   addPlant,
+  applyCareReport,
   canAddPlant,
   dueStatus,
   fertilizeDueDate,
@@ -9,6 +10,7 @@ import {
   groupByRoom,
   isWaterDue,
   logCare,
+  previewCareReport,
   removePlant,
   snoozeCare,
   todayIso,
@@ -21,7 +23,7 @@ import {
   type ShelfState,
 } from '../utils/care';
 import { compressImage, loadAllPhotos, savePhoto } from '../utils/shelfStore';
-import { decodeCareReport, readHashParam } from '../utils/shareLinks';
+import { decodeCareReport, readHashParam, type CareReportPayload } from '../utils/shareLinks';
 import { EmptyState, ErrorState, SuccessBanner } from '../components/StateViews';
 import type { PiUser } from '../utils/piSdk';
 
@@ -33,6 +35,7 @@ interface Props {
 }
 
 export function ShelfPage({ user, shelf, unlimitedPlants, onChange }: Props) {
+  const location = useLocation();
   const today = todayIso();
   const [photos, setPhotos] = useState<Record<string, string>>({});
   const [showForm, setShowForm] = useState(false);
@@ -44,6 +47,7 @@ export function ShelfPage({ user, shelf, unlimitedPlants, onChange }: Props) {
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingReport, setPendingReport] = useState<CareReportPayload | null>(null);
   const [warnId, setWarnId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const by = user?.username ? '@' + user.username : 'Household';
@@ -65,28 +69,39 @@ export function ShelfPage({ user, shelf, unlimitedPlants, onChange }: Props) {
   }, []);
 
   useEffect(() => {
-    const raw = readHashParam(window.location.hash, 'r');
+    if (!user) return;
+    const raw = readHashParam(location.hash || window.location.hash, 'r');
     if (!raw) return;
+    window.history.replaceState(null, '', '/shelf');
     const report = decodeCareReport(raw);
     if (!report) {
       setNotice(null);
-      setFormError('That sitter report link is damaged, so nothing was imported.');
+      setPendingReport(null);
+      setFormError('That sitter report link is invalid or contains future dates, so nothing was imported.');
       return;
     }
-    let next = shelf;
-    for (const item of report.items) {
-      if (!next.plants.some((p) => p.id === item.plantId)) continue;
-      if (item.action === 'snooze') next = snoozeCare(next, item.plantId, item.kind, item.by, new Date(item.at));
-      else next = logCare(next, item.plantId, item.kind, item.by, new Date(item.at));
+    const preview = previewCareReport(shelf, report);
+    if (preview.applicable.length === 0) {
+      setPendingReport(null);
+      setFormError(null);
+      setNotice(
+        preview.skippedDuplicates > 0
+          ? 'All care updates in that sitter report were already imported. Nothing changed.'
+          : 'No plants in that sitter report matched your current shelf. Nothing changed.'
+      );
+      return;
     }
-    onChange(next);
-    setNotice(`Imported ${report.items.length} care update${report.items.length === 1 ? '' : 's'} from ${report.by}.`);
-    window.history.replaceState(null, '', '/shelf');
-    // Import once on arrival.
+    setFormError(null);
+    setPendingReport(report);
+    // Preview once on arrival when signed in.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [user, location.hash]);
 
   const rooms = useMemo(() => groupByRoom(shelf.plants), [shelf.plants]);
+  const pendingPreview = useMemo(
+    () => (pendingReport ? previewCareReport(shelf, pendingReport) : null),
+    [pendingReport, shelf]
+  );
   const dueCount = shelf.plants.filter((p) => isWaterDue(p, today)).length;
   const undoOpen = undoStillAvailable(shelf, nowMs);
 
@@ -168,6 +183,63 @@ export function ShelfPage({ user, shelf, unlimitedPlants, onChange }: Props) {
       {notice && <SuccessBanner message={notice} />}
       {formError && !showForm && <ErrorState title="Could not update the shelf" body={formError} />}
 
+      {pendingReport && pendingPreview && pendingPreview.applicable.length > 0 && (
+        <section
+          aria-label="Sitter report preview"
+          className="rounded-3xl border border-[#1F4D3A]/30 bg-white p-4 shadow-sm"
+        >
+          <p className="text-xs font-bold uppercase tracking-wider text-[#1F4D3A]">Review sitter report</p>
+          <h2 className="mt-1 text-lg font-bold">
+            {pendingPreview.applicable.length} care update{pendingPreview.applicable.length === 1 ? '' : 's'} from {pendingPreview.by}
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed text-[#4E6356]">
+            Confirm before updating your shelf. Older entries are kept in history without moving any plant’s latest care date backward.
+          </p>
+          <ul className="mt-3 space-y-2">
+            {pendingPreview.applicable.map((entry, idx) => (
+              <li key={`${entry.item.plantId}-${entry.item.at}-${idx}`} className="rounded-2xl border border-[#D5E0D2] bg-[#F4F7F1] px-3 py-2 text-sm">
+                <span className="font-bold">
+                  {entry.item.action === 'snooze' ? 'Snoozed' : entry.item.kind === 'water' ? 'Watered' : 'Fertilized'} {entry.plantName}
+                </span>{' '}
+                <span className="text-[#4E6356]">· {entry.room} · {formatDay(entry.item.at)}</span>
+                {!entry.advancesLatestDate && (
+                  <span className="mt-0.5 block text-xs text-[#4E6356]">Older entry — latest care date stays unchanged</span>
+                )}
+              </li>
+            ))}
+          </ul>
+          {pendingPreview.skippedDuplicates > 0 && (
+            <p className="mt-2 text-xs text-[#4E6356]">
+              Ignored {pendingPreview.skippedDuplicates} duplicate update{pendingPreview.skippedDuplicates === 1 ? '' : 's'}.
+            </p>
+          )}
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const res = applyCareReport(shelf, pendingReport);
+                onChange(res.state);
+                setPendingReport(null);
+                setNotice(`Imported ${res.appliedCount} care update${res.appliedCount === 1 ? '' : 's'} from ${pendingReport.by}. Undo stays available for 5 minutes.`);
+              }}
+              className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-[#1F4D3A] px-3 text-sm font-bold text-white"
+            >
+              Confirm import
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPendingReport(null);
+                setNotice('Sitter report dismissed. Nothing was imported.');
+              }}
+              className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-[#D5E0D2] bg-white px-3 text-sm font-bold"
+            >
+              Dismiss
+            </button>
+          </div>
+        </section>
+      )}
+
       {dueCount > 0 && (
         <button
           type="button"
@@ -187,7 +259,7 @@ export function ShelfPage({ user, shelf, unlimitedPlants, onChange }: Props) {
           type="button"
           onClick={() => {
             onChange(undoWaterAll(shelf));
-            setNotice('Water-all-due was undone.');
+            setNotice('Last shelf update was undone.');
           }}
           className="inline-flex min-h-[44px] w-full items-center justify-center rounded-2xl border border-[#C4653A] bg-white px-4 text-sm font-bold text-[#8A3E22]"
         >

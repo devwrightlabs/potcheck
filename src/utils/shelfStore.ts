@@ -1,7 +1,8 @@
-import { emptyShelf, type ShelfState } from './care';
+import { emptyShelf, sanitizeShelfState, type ShelfState } from './care';
 
 const STORAGE_KEY = 'potcheck.shelf.v1';
 const SESSION_KEY = 'potcheck.pi.user';
+const SESSION_TOKEN_KEY = 'potcheck.pi.session';
 const TOKEN_KEY = 'potcheck.entitlement.tokens';
 
 export function loadShelf(): ShelfState {
@@ -9,14 +10,8 @@ export function loadShelf(): ShelfState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return emptyShelf();
-    const parsed = JSON.parse(raw) as Partial<ShelfState>;
-    return {
-      version: 1,
-      plants: Array.isArray(parsed.plants) ? parsed.plants : [],
-      events: Array.isArray(parsed.events) ? parsed.events : [],
-      sitterLinks: Array.isArray(parsed.sitterLinks) ? parsed.sitterLinks : [],
-      undo: parsed.undo ?? null,
-    };
+    const parsed = JSON.parse(raw) as unknown;
+    return sanitizeShelfState(parsed);
   } catch {
     return emptyShelf();
   }
@@ -25,6 +20,11 @@ export function loadShelf(): ShelfState {
 export function saveShelf(state: ShelfState): void {
   if (typeof window === 'undefined') return;
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
+
+export function resetShelfStorage(): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(STORAGE_KEY);
 }
 
 export interface StoredPiUser {
@@ -49,6 +49,22 @@ export function savePiUser(user: StoredPiUser | null): void {
   if (typeof window === 'undefined') return;
   if (!user) window.sessionStorage.removeItem(SESSION_KEY);
   else window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(user));
+}
+
+export function loadSessionToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessionToken(token: string | null): void {
+  if (typeof window === 'undefined') return;
+  if (!token) window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  else window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
 }
 
 export function loadEntitlementTokens(): string[] {

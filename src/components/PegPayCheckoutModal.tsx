@@ -2,16 +2,18 @@ import { useEffect, useState } from 'react';
 import { ShieldCheck, X } from 'lucide-react';
 import {
   PEGPAY_PRODUCTS,
-  fetchPegPayQuote,
+  fetchSignedPegPayQuote,
   isQuoteExpired,
   verifyPaymentForUnlock,
   type PegPayQuote,
   type PegPaySku,
 } from '../utils/pegpay';
-import { initPiSdk } from '../utils/piSdk';
+import { initPiSdk, type PiUser } from '../utils/piSdk';
 
 interface Props {
   sku: PegPaySku | null;
+  user: PiUser | null;
+  sessionToken: string | null;
   onClose: () => void;
   onVerified: (result: { sku: PegPaySku; token: string; piPaid: string }) => void;
 }
@@ -28,7 +30,7 @@ type PiPaymentApi = {
   ) => void;
 };
 
-export function PegPayCheckoutModal({ sku, onClose, onVerified }: Props) {
+export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerified }: Props) {
   const product = PEGPAY_PRODUCTS.find((p) => p.sku === sku) ?? null;
   const [quote, setQuote] = useState<PegPayQuote | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -40,14 +42,25 @@ export function PegPayCheckoutModal({ sku, onClose, onVerified }: Props) {
     setStatus('idle');
     setMessage(null);
     setQuote(null);
+    if (!user || !sessionToken) {
+      setStatus('error');
+      setMessage('Sign in with Pi first so your pass is bound to your Pi account.');
+      return;
+    }
     let cancelled = false;
-    fetchPegPayQuote(sku).then((q) => {
-      if (!cancelled) setQuote(q);
+    fetchSignedPegPayQuote(sku, sessionToken).then((res) => {
+      if (cancelled) return;
+      if (res.quote && res.quote.quoteToken) {
+        setQuote(res.quote);
+      } else {
+        setStatus('error');
+        setMessage(res.error || 'Signed checkout quote is unavailable. Paid features stay locked.');
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [sku]);
+  }, [sku, user, sessionToken]);
 
   useEffect(() => {
     if (!sku) return;
@@ -60,17 +73,35 @@ export function PegPayCheckoutModal({ sku, onClose, onVerified }: Props) {
   const expired = quote ? isQuoteExpired(quote, nowMs) : false;
   const secondsLeft = quote ? Math.max(0, Math.ceil((quote.expiresAtMs - nowMs) / 1000)) : 0;
 
-  async function postJson(path: string, body: unknown) {
+  async function postAuthedJson(path: string, body: unknown, token: string) {
     const res = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
       body: JSON.stringify(body),
     });
     return res.ok;
   }
 
+  function handleRefreshQuote() {
+    if (!sku || !sessionToken) return;
+    setStatus('idle');
+    setMessage(null);
+    void fetchSignedPegPayQuote(sku, sessionToken).then((res) => {
+      if (res.quote && res.quote.quoteToken) {
+        setQuote(res.quote);
+      } else {
+        setStatus('error');
+        setMessage(res.error || 'Signed checkout quote is unavailable. Paid features stay locked.');
+      }
+    });
+  }
+
   function handlePay() {
-    if (!sku || !quote || expired || status === 'paying') return;
+    if (!sku || !quote || !quote.quoteToken || !sessionToken || expired || status === 'paying') return;
     const Pi = (window as unknown as { Pi?: PiPaymentApi }).Pi;
     if (!Pi || typeof Pi.createPayment !== 'function') {
       setStatus('error');
@@ -82,25 +113,31 @@ export function PegPayCheckoutModal({ sku, onClose, onVerified }: Props) {
     setMessage(null);
     const currentSku = sku;
     const currentQuote = quote;
+    const currentSession = sessionToken;
     try {
       Pi.createPayment(
         {
           amount: currentQuote.piAmount,
           memo: `PotCheck: ${product?.name ?? 'Pass'}`,
-          metadata: { app: 'potcheck', sku: currentSku, quoteId: currentQuote.quoteId },
+          metadata: {
+            app: 'potcheck',
+            sku: currentSku,
+            quoteId: currentQuote.quoteId,
+            quoteToken: currentQuote.quoteToken,
+          },
         },
         {
           onReadyForServerApproval: (paymentId) => {
-            void postJson('/api/pegpay/approve', { paymentId });
+            void postAuthedJson('/api/pegpay/approve', { paymentId }, currentSession);
           },
           onReadyForServerCompletion: (paymentId, txid) => {
             void (async () => {
-              await postJson('/api/pegpay/complete', { paymentId, txid });
+              await postAuthedJson('/api/pegpay/complete', { paymentId, txid }, currentSession);
               const result = await verifyPaymentForUnlock({
                 paymentId,
                 txid,
                 sku: currentSku,
-                piAmount: currentQuote.piAmount,
+                sessionToken: currentSession,
               });
               if (result.verified && result.token && result.sku) {
                 onVerified({ sku: result.sku, token: result.token, piPaid: currentQuote.piFormatted });
@@ -144,16 +181,16 @@ export function PegPayCheckoutModal({ sku, onClose, onVerified }: Props) {
         <div className="mt-4 rounded-2xl border border-[#D5E0D2] bg-white p-4">
           <div className="flex items-center justify-between text-xs font-semibold text-[#4E6356]">
             <span>One-time Pi total</span>
-            <span>{quote ? (expired ? 'Quote expired' : `Rate locked ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, '0')}`) : 'Loading quote'}</span>
+            <span>{quote ? (expired ? 'Quote expired' : `Rate locked ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, '0')}`) : sessionToken ? 'Loading quote' : 'Sign in required'}</span>
           </div>
           <p className="mt-2 text-3xl font-bold">{quote ? quote.piFormatted : '…'}</p>
           <p className="mt-2 text-xs leading-relaxed text-[#4E6356]">
             Non-custodial Pi payment through the public PegPay checkout. Nothing unlocks until the payment is verified.
           </p>
-          {expired && sku && (
+          {expired && sku && sessionToken && (
             <button
               type="button"
-              onClick={() => fetchPegPayQuote(sku).then(setQuote)}
+              onClick={handleRefreshQuote}
               className="mt-3 inline-flex min-h-[44px] items-center rounded-xl bg-[#1F4D3A] px-4 text-xs font-bold text-white"
             >
               Refresh quote
@@ -169,12 +206,12 @@ export function PegPayCheckoutModal({ sku, onClose, onVerified }: Props) {
 
         <button
           type="button"
-          disabled={!quote || expired || status === 'paying'}
+          disabled={!quote || !quote.quoteToken || !sessionToken || expired || status === 'paying'}
           onClick={handlePay}
           className="mt-4 inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl bg-[#1F4D3A] px-5 text-sm font-extrabold text-white disabled:opacity-50"
         >
           <ShieldCheck className="h-5 w-5" aria-hidden="true" />
-          {status === 'paying' ? 'Waiting for verified payment…' : quote ? `Pay ${quote.piFormatted} with Pi` : 'Loading quote'}
+          {status === 'paying' ? 'Waiting for verified payment…' : quote ? `Pay ${quote.piFormatted} with Pi` : sessionToken ? 'Loading quote' : 'Sign in with Pi first'}
         </button>
         <p className="mt-2.5 text-center text-xs text-[#4E6356]">Powered by PegPay</p>
       </div>
