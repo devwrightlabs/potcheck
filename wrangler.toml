@@ -7,3 +7,12 @@ compatibility_date = "2026-01-01"
 [[services]]
 binding = "PEGPAY"
 service = "pi-gateway"
+
+# Server-side one-pending-payment lock. Prepared locally only.
+# Do not create the live database or apply this migration without Brenden's explicit approval.
+# Until PAYMENTS_DB is bound, payment endpoints fail closed whenever checkout is enabled.
+# [[d1_databases]]
+# binding = "PAYMENTS_DB"
+# database_name = "potcheck-payments"
+# database_id = "<created only after approval>"
+# migrations_dir = "migrations"

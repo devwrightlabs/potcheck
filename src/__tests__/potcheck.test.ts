@@ -31,6 +31,7 @@ import {
 import { createPegPayQuote, formatPiOnly, hasHomeShelf, hasSitterSeason, PEGPAY_PRODUCTS } from '../utils/pegpay.ts';
 import { getPiInitConfig, isPiSandbox } from '../utils/piSdk.ts';
 import worker from '../../pages/_worker.js';
+import { createMemoryD1 } from './memory-d1.ts';
 
 const today = '2026-12-27';
 const TEST_NOW_MS = Date.parse('2026-12-27T12:00:00.000Z');
@@ -289,6 +290,7 @@ describe('worker fail-closed payments, signed quotes, sessions, and headers', ()
     PI_API_KEY: 'pi-live-key-not-entitlement-secret',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
     PAID_UNLOCKS_ENABLED: 'true',
+    PAYMENTS_DB: createMemoryD1(),
   };
 
   async function withMockFetch(
@@ -888,6 +890,7 @@ describe('restore purchase after a completed payment was not unlocked', () => {
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
     PAID_UNLOCKS_ENABLED: 'true',
+    PAYMENTS_DB: createMemoryD1(),
   };
 
   function memoryStorage() {
@@ -1238,6 +1241,7 @@ describe('pending payment recovery, storage failure, and per-user scope', () => 
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
     PAID_UNLOCKS_ENABLED: 'true',
+    PAYMENTS_DB: createMemoryD1(),
   };
 
   function memoryStorage(failWrites = false) {
@@ -1466,6 +1470,7 @@ describe('pending status checks, archived retries, and legacy records', () => {
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
     PAID_UNLOCKS_ENABLED: 'true',
+    PAYMENTS_DB: createMemoryD1(),
   };
   const unconfiguredEnv = {
     ASSETS: assets,
@@ -1685,6 +1690,7 @@ describe('payment IDs survive awaiting approval, other accounts, and Pi 404', ()
     PI_API_KEY: 'pi-test-key',
     ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
     PAID_UNLOCKS_ENABLED: 'true',
+    PAYMENTS_DB: createMemoryD1(),
   };
 
   type Stored = { paymentId: string; uid?: string; archived?: boolean };
@@ -1942,6 +1948,7 @@ describe('server-side paid unlocks flag and archived payment recheck before new 
   const enabledEnv = {
     ...secretsOnlyEnv,
     PAID_UNLOCKS_ENABLED: 'true',
+    PAYMENTS_DB: createMemoryD1(),
   };
 
   async function withWindow<T>(fn: (store: Map<string, string>) => Promise<T>): Promise<T> {
@@ -2212,7 +2219,7 @@ describe('server-side paid unlocks flag and archived payment recheck before new 
         assert.equal(storedRecords(store).length, 0);
       });
 
-      // Case B: cancel fails -> warns user clearly before allowing confirmation
+      // Case B: cancel fails -> blocks a new payment, even if the user confirms
       sdk.resetPendingPaymentMemory();
       ledger.payments.pay_wait2 = {
         identifier: 'pay_wait2',
@@ -2229,12 +2236,14 @@ describe('server-side paid unlocks flag and archived payment recheck before new 
 
         const firstCheck = await sdk.prepareForNewPayment(session);
         assert.equal(firstCheck.allowed, false);
-        assert.equal(firstCheck.needsConfirmation, true);
+        assert.notEqual(firstCheck.needsConfirmation, true);
         assert.equal(firstCheck.reason, 'archived_unpaid_warning');
         assert.equal(storedRecords(store)[0]?.paymentId, 'pay_wait2');
 
+        // Confirmation no longer overrides an unresolved earlier payment.
         const confirmedCheck = await sdk.prepareForNewPayment(session, { allowUnpaidArchivedConfirmation: true });
-        assert.equal(confirmedCheck.allowed, true);
+        assert.equal(confirmedCheck.allowed, false);
+        assert.equal(storedRecords(store)[0]?.paymentId, 'pay_wait2');
       });
     });
   });
@@ -2245,7 +2254,7 @@ describe('server-side paid unlocks flag and archived payment recheck before new 
     await withWindow(async (store) => {
       const users = { 'tok-payer': { uid: 'payer-1', username: 'alice' } };
 
-      // Archived 404 payment -> warns clearly until explicitly confirmed
+      // Archived 404 payment -> blocks a new payment
       await withMockedPi(enabledEnv, { users, payments: {} }, async () => {
         const session = await sessionFor('tok-payer', enabledEnv);
         sdk.setActivePaymentUser('payer-1');
@@ -2255,11 +2264,12 @@ describe('server-side paid unlocks flag and archived payment recheck before new 
 
         const warn = await sdk.prepareForNewPayment(session);
         assert.equal(warn.allowed, false);
-        assert.equal(warn.needsConfirmation, true);
+        assert.notEqual(warn.needsConfirmation, true);
         assert.equal(warn.reason, 'archived_unpaid_warning');
 
+        // A Pi 404 is not a confirmed cancellation, so confirmation cannot start a new payment.
         const confirmed = await sdk.prepareForNewPayment(session, { allowUnpaidArchivedConfirmation: true });
-        assert.equal(confirmed.allowed, true);
+        assert.equal(confirmed.allowed, false);
         assert.equal(storedRecords(store)[0]?.paymentId, 'pay_404');
       });
 

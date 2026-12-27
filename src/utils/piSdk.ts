@@ -649,7 +649,7 @@ export interface PrePaymentCheckResult {
  */
 export async function prepareForNewPayment(
   sessionToken: string | null,
-  opts?: { allowUnpaidArchivedConfirmation?: boolean }
+  _opts?: { allowUnpaidArchivedConfirmation?: boolean }
 ): Promise<PrePaymentCheckResult> {
   if (isPayBlockedByPendingPayment()) {
     return { allowed: false, reason: 'open_payment', message: OPEN_PAYMENT_MESSAGE };
@@ -849,15 +849,17 @@ export async function prepareForNewPayment(
     };
   }
 
-  if (warnings.length > 0 && !opts?.allowUnpaidArchivedConfirmation) {
+  if (warnings.length > 0) {
+    // An earlier payment that is still awaiting approval, or that Pi cannot find, is not resolved.
+    // Never offer to start a new payment while it is unresolved.
     return {
       allowed: false,
-      needsConfirmation: true,
+      needsConfirmation: false,
       reason: 'archived_unpaid_warning',
       paymentId: warnings[0].paymentId,
       message:
         warnings.map((w) => w.detail).join(' ') +
-        ' If that earlier payment completes later, you can restore it on the Passes page. Confirm if you still want to start a new payment.',
+        ' Pay stays off until that earlier payment is confirmed canceled or completed. If it completes later, restore it on the Passes page.',
     };
   }
 
@@ -951,4 +953,72 @@ export async function verifyPiAccessToken(accessToken: string): Promise<Verified
     };
   }
   throw new Error(data?.error || 'We could not verify your Pi sign-in. Please try signing in with Pi again.');
+}
+
+const RESERVATION_KEY = 'potcheck.checkoutReservation';
+
+export function rememberCheckoutReservation(reservationId: string): void {
+  try {
+    sessionStorage.setItem(RESERVATION_KEY, reservationId);
+  } catch {
+    // Approval still sends the reservation stored in payment metadata.
+  }
+}
+
+export function readCheckoutReservation(): string {
+  try {
+    return sessionStorage.getItem(RESERVATION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Ask the server to reserve the single checkout slot for this Pi account before Pi.createPayment.
+ * Fails closed on any error. Saved payment IDs are sent so the server can adopt unresolved earlier payments.
+ */
+export async function reserveCheckout(
+  sessionToken: string,
+  sku: string
+): Promise<{ reserved: boolean; reservationId?: string; message?: string }> {
+  try {
+    const res = await fetch('/api/pegpay/reserve', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: 'Bearer ' + sessionToken,
+      },
+      body: JSON.stringify({ sku, priorPaymentIds: pendingPaymentIds() }),
+    });
+    const data = (await res.json().catch(() => null)) as { reserved?: boolean; reservationId?: string; error?: string } | null;
+    if (!res.ok || !data || data.reserved !== true || typeof data.reservationId !== 'string' || !data.reservationId) {
+      return {
+        reserved: false,
+        message: (data && data.error) || 'Could not reserve checkout. Pay stays off so you are not charged twice.',
+      };
+    }
+    rememberCheckoutReservation(data.reservationId);
+    return { reserved: true, reservationId: data.reservationId };
+  } catch {
+    return { reserved: false, message: 'Could not reserve checkout. Pay stays off so you are not charged twice.' };
+  }
+}
+
+/** Release a reservation only when Pi Wallet never produced a payment ID. */
+export async function releaseCheckoutReservation(sessionToken: string, reservationId: string): Promise<void> {
+  if (!sessionToken || !reservationId) return;
+  try {
+    await fetch('/api/pegpay/release-reservation', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: 'Bearer ' + sessionToken,
+      },
+      body: JSON.stringify({ reservationId }),
+    });
+  } catch {
+    // Leave the reservation in place; the server keeps blocking a second checkout.
+  }
 }

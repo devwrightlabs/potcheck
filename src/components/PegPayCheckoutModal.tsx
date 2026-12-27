@@ -16,6 +16,7 @@ import {
   fetchCheckoutEnabled,
   isPayBlockedByPendingPayment,
   prepareForNewPayment,
+  reserveCheckout,
   reconcileCurrentPendingPayments,
   reconcilePendingPayment,
   rememberPendingPayment,
@@ -161,6 +162,14 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
       setMessage(check.message || OPEN_PAYMENT_MESSAGE);
       return;
     }
+    const reservation = await reserveCheckout(sessionToken, sku);
+    if (!reservation.reserved || !reservation.reservationId) {
+      setBlockedByPending(true);
+      setStatus('error');
+      setMessage(reservation.message || 'Could not reserve checkout. Pay stays off so you are not charged twice.');
+      return;
+    }
+    const reservationId = reservation.reservationId;
     initPiSdk();
     setStatus('paying');
     setMessage(null);
@@ -177,6 +186,7 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
             sku: currentSku,
             quoteId: currentQuote.quoteId,
             quoteToken: currentQuote.quoteToken,
+            reservationId,
           },
         },
         {
@@ -191,7 +201,7 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
                     Accept: 'application/json',
                     Authorization: 'Bearer ' + currentSession,
                   },
-                  body: JSON.stringify({ paymentId }),
+                  body: JSON.stringify({ paymentId, reservationId }),
                 });
                 const data = (await res.json().catch(() => null)) as { approved?: boolean; error?: string } | null;
                 if (!res.ok || data?.approved !== true) {
@@ -306,13 +316,6 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
         {archivedWarning && (
           <div className="mt-3 rounded-2xl border border-[#E7C7B4] bg-[#FFF8F4] px-3 py-3 text-sm text-[#8A3E22]" role="alert">
             <p>{archivedWarning}</p>
-            <button
-              type="button"
-              onClick={() => void handlePay(true)}
-              className="mt-2 inline-flex min-h-[44px] items-center rounded-xl bg-[#8A3E22] px-3 text-xs font-bold text-white"
-            >
-              Continue and start a new payment
-            </button>
           </div>
         )}
 
