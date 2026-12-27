@@ -324,7 +324,7 @@ async function validatePaymentAgainstQuote(env, payment, session, opts = {}) {
     return { ok: false, status: 402, reason: 'Payment was canceled.' };
   }
   if (opts.requireVerified) {
-    const verified = status.transaction_verified === true || status.developer_completed === true;
+    const verified = status.transaction_verified === true;
     if (!verified) {
       return { ok: false, status: 402, reason: 'Payment was not verified on Pi.' };
     }

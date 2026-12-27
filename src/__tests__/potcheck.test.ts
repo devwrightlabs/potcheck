@@ -706,4 +706,171 @@ describe('worker fail-closed payments, signed quotes, sessions, and headers', ()
       }
     );
   });
+
+  it('does not unlock when Pi reports developer_completed without transaction_verified', async () => {
+    const sessionA = await signInTestUser('uid_a', 'alice');
+    const quote = await getSignedQuote(sessionA, 'home_shelf_pass');
+    await withMockFetch(
+      (url) => {
+        if (url === 'https://api.minepi.com/v2/payments/pay_dev_completed') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pay_dev_completed',
+              user_uid: 'uid_a',
+              amount: quote.piAmount,
+              metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+              status: { transaction_verified: false, developer_completed: true, cancelled: false },
+              created_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+      async () => {
+        const res = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+            body: JSON.stringify({ paymentId: 'pay_dev_completed', sku: 'home_shelf_pass' }),
+          }),
+          fullEnv
+        );
+        assert.equal(res.status, 402);
+        const data = (await res.json()) as { verified: boolean; token?: string };
+        assert.equal(data.verified, false);
+        assert.equal(data.token, undefined);
+      }
+    );
+  });
+});
+
+describe('Pi sign-in fails closed and incomplete payments are recovered', () => {
+  it('rejects sign-in verification when /api/auth/pi is missing, method-blocked, or unreachable', async () => {
+    const { verifyPiAccessToken } = await import('../utils/piSdk.ts');
+    const orig = globalThis.fetch;
+    try {
+      for (const status of [404, 405]) {
+        globalThis.fetch = (async () => new Response('missing', { status })) as typeof fetch;
+        await assert.rejects(() => verifyPiAccessToken('tok'), /unavailable|could not verify/i);
+      }
+      globalThis.fetch = (async () => {
+        throw new Error('network down');
+      }) as typeof fetch;
+      await assert.rejects(() => verifyPiAccessToken('tok'), /could not verify/i);
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+
+  it('does not accept the client-side Pi user when server verification is unavailable', async () => {
+    const { signInWithPi } = await import('../utils/piSdk.ts');
+    const origFetch = globalThis.fetch;
+    const g = globalThis as unknown as { window?: unknown; Pi?: unknown };
+    const previousWindow = g.window;
+    g.window = {
+      location: { hostname: 'potcheck.test' },
+      setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
+      Pi: {
+        init: () => {},
+        authenticate: async () => ({
+          user: { uid: 'client-uid', username: 'client-user' },
+          accessToken: 'client-token',
+        }),
+      },
+    };
+    try {
+      globalThis.fetch = (async () => new Response('missing', { status: 404 })) as typeof fetch;
+      await assert.rejects(() => signInWithPi(), /unavailable|could not verify/i);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (previousWindow === undefined) delete g.window;
+      else g.window = previousWindow;
+    }
+  });
+
+  it('recovers an incomplete payment through complete and verify after a signed session', async () => {
+    const { recoverIncompletePayment } = await import('../utils/piSdk.ts');
+    const calls: string[] = [];
+    const orig = globalThis.fetch;
+    const store = new Map<string, string>();
+    const g = globalThis as unknown as { window?: { localStorage: Storage } };
+    const previousWindow = g.window;
+    g.window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => store.clear(),
+        key: () => null,
+        length: 0,
+      } as Storage,
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      if (url === '/api/pegpay/verify') {
+        return new Response(JSON.stringify({ verified: true, token: 'entitlement-token', sku: 'home_shelf_pass' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ completed: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    try {
+      await recoverIncompletePayment(
+        {
+          identifier: 'pay_incomplete',
+          transaction: { txid: 'tx_incomplete' },
+          metadata: { sku: 'home_shelf_pass' },
+        },
+        'signed-session'
+      );
+      assert.deepEqual(calls, ['/api/pegpay/complete', '/api/pegpay/verify']);
+      assert.deepEqual(JSON.parse(store.get('potcheck.entitlement.tokens') || '[]'), ['entitlement-token']);
+    } finally {
+      globalThis.fetch = orig;
+      if (previousWindow === undefined) delete g.window;
+      else g.window = previousWindow;
+    }
+  });
+
+  it('does not store an entitlement when incomplete-payment verification is not verified', async () => {
+    const { recoverIncompletePayment } = await import('../utils/piSdk.ts');
+    const orig = globalThis.fetch;
+    const store = new Map<string, string>();
+    const g = globalThis as unknown as { window?: { localStorage: Storage } };
+    const previousWindow = g.window;
+    g.window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => store.clear(),
+        key: () => null,
+        length: 0,
+      } as Storage,
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/api/pegpay/verify') {
+        return new Response(JSON.stringify({ verified: false, reason: 'locked' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ completed: false }), { status: 503 });
+    }) as typeof fetch;
+    try {
+      await recoverIncompletePayment(
+        { identifier: 'pay_incomplete', transaction: { txid: 'tx_incomplete' }, metadata: { sku: 'home_shelf_pass' } },
+        'signed-session'
+      );
+      assert.equal(store.has('potcheck.entitlement.tokens'), false);
+    } finally {
+      globalThis.fetch = orig;
+      if (previousWindow === undefined) delete g.window;
+      else g.window = previousWindow;
+    }
+  });
 });

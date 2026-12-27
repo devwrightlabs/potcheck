@@ -87,10 +87,12 @@ export async function signInWithPi(): Promise<{ user: PiUser; accessToken: strin
       'Open PotCheck inside Pi Browser or Pi Developer Portal Sandbox to sign in with Pi.'
     );
   }
+
   initPiSdk();
+  let incompletePayment: unknown = null;
   const auth = await Promise.race([
-    Pi.authenticate(['username', 'payments'], () => {
-      // Incomplete payments are completed non-custodially by the Pi payment callbacks.
+    Pi.authenticate(['username', 'payments'], (payment) => {
+      incompletePayment = payment;
     }),
     new Promise<never>((_, reject) => {
       window.setTimeout(() => {
@@ -99,23 +101,93 @@ export async function signInWithPi(): Promise<{ user: PiUser; accessToken: strin
     }),
   ]);
   // Server-side verification: the Pages Worker checks the token with Pi Platform GET /v2/me and issues a signed session.
+  // Never accept the client-side Pi user when verification is missing or unavailable.
   const verified = await verifyPiAccessToken(auth.accessToken);
+  if (!verified.sessionToken || !verified.user.uid || !verified.user.username) {
+    throw new Error('We could not verify your Pi sign-in. Please try signing in with Pi again.');
+  }
+  if (incompletePayment) {
+    await recoverIncompletePayment(incompletePayment, verified.sessionToken);
+  }
   return {
-    user: verified?.user ?? {
-      uid: auth.user.uid,
-      username: auth.user.username,
-    },
+    user: verified.user,
     accessToken: auth.accessToken,
-    sessionToken: verified?.sessionToken ?? null,
+    sessionToken: verified.sessionToken,
   };
+}
+
+const RECOVERABLE_SKUS = new Set(['home_shelf_pass', 'sitter_season_pack']);
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+/**
+ * Finish an incomplete Pi payment found during sign-in.
+ * Uses the signed session. Never unlocks locally unless /api/pegpay/verify returns a verified token.
+ * Failures stay locked and do not undo a successful sign-in.
+ */
+export async function recoverIncompletePayment(payment: unknown, sessionToken: string): Promise<void> {
+  if (!sessionToken) return;
+  const record = asRecord(payment);
+  if (!record) return;
+  const paymentId = typeof record.identifier === 'string' ? record.identifier.trim() : '';
+  if (!paymentId) return;
+  const tx = asRecord(record.transaction);
+  const txid = tx && typeof tx.txid === 'string' ? tx.txid.trim() : '';
+  const metadata = asRecord(record.metadata);
+  const sku = metadata && typeof metadata.sku === 'string' ? metadata.sku.trim() : '';
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    Authorization: 'Bearer ' + sessionToken,
+  };
+  try {
+    if (txid) {
+      await fetch('/api/pegpay/complete', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ paymentId, txid }),
+      });
+      if (RECOVERABLE_SKUS.has(sku)) {
+        const res = await fetch('/api/pegpay/verify', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ paymentId, txid, sku }),
+        });
+        const data = (await res.json().catch(() => null)) as { verified?: boolean; token?: string } | null;
+        if (res.ok && data?.verified === true && typeof data.token === 'string' && data.token) {
+          const existingRaw = window.localStorage.getItem('potcheck.entitlement.tokens');
+          let existing: string[] = [];
+          try {
+            const parsed = existingRaw ? (JSON.parse(existingRaw) as unknown) : [];
+            if (Array.isArray(parsed)) existing = parsed.filter((item): item is string => typeof item === 'string');
+          } catch {
+            existing = [];
+          }
+          if (!existing.includes(data.token)) {
+            window.localStorage.setItem('potcheck.entitlement.tokens', JSON.stringify([...existing, data.token]));
+          }
+        }
+      }
+      return;
+    }
+    await fetch('/api/pegpay/approve', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ paymentId }),
+    });
+  } catch {
+    // Incomplete-payment recovery failed. Paid features stay locked.
+  }
 }
 
 /**
  * POST the Pi accessToken to /api/auth/pi for server-side verification and a signed session token.
- * Returns null only when the endpoint is unavailable (plain vite dev).
- * Throws when the server rejects the token (401), is unconfigured (503), or verification fails (502).
+ * Throws when verification is unavailable (network failure, 404, or 405), the server rejects the token (401),
+ * signing is unconfigured (503), or verification fails (502). Never falls back to the client-side Pi user.
  */
-export async function verifyPiAccessToken(accessToken: string): Promise<VerifiedPiAuth | null> {
+export async function verifyPiAccessToken(accessToken: string): Promise<VerifiedPiAuth> {
   let res: Response;
   try {
     res = await fetch('/api/auth/pi', {
@@ -124,9 +196,11 @@ export async function verifyPiAccessToken(accessToken: string): Promise<Verified
       body: JSON.stringify({ accessToken }),
     });
   } catch {
-    return null;
+    throw new Error('We could not verify your Pi sign-in. Please try signing in with Pi again.');
   }
-  if (res.status === 404 || res.status === 405) return null;
+  if (res.status === 404 || res.status === 405) {
+    throw new Error('Pi sign-in verification is unavailable. Please try signing in with Pi again.');
+  }
   const data = (await res.json().catch(() => null)) as
     | { verified?: boolean; user?: { uid?: string; username?: string }; sessionToken?: string; error?: string }
     | null;
