@@ -1,14 +1,48 @@
 import { useEffect, useState } from 'react';
 import { PEGPAY_PRODUCTS, fetchPegPayQuote, type PegPaySku } from '../utils/pegpay';
+import {
+  hasRestorablePayment,
+  isPayBlockedByPendingPayment,
+  loadPaymentNotice,
+  restorePurchases,
+} from '../utils/piSdk';
 
 export function PassesPage({
   unlocked,
   onCheckout,
+  sessionToken,
+  signedIn,
+  onRestored,
 }: {
   unlocked: PegPaySku[];
   onCheckout: (sku: PegPaySku) => void;
+  sessionToken: string | null;
+  signedIn: boolean;
+  onRestored: () => void;
 }) {
   const [prices, setPrices] = useState<Record<string, string>>({});
+  const [payBlocked, setPayBlocked] = useState(() => isPayBlockedByPendingPayment());
+  const [restorable, setRestorable] = useState(() => hasRestorablePayment());
+  const [notice, setNotice] = useState<string | null>(() => loadPaymentNotice());
+  const [restoring, setRestoring] = useState(false);
+
+  function refreshPaymentState() {
+    setPayBlocked(isPayBlockedByPendingPayment());
+    setRestorable(hasRestorablePayment());
+    setNotice(loadPaymentNotice());
+  }
+
+  async function handleRestore() {
+    setRestoring(true);
+    try {
+      const result = await restorePurchases(sessionToken);
+      if (result.restored) onRestored();
+      refreshPaymentState();
+      setNotice(result.message);
+    } finally {
+      setRestoring(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -33,6 +67,24 @@ export function PassesPage({
         </p>
       </section>
 
+      {(notice || payBlocked || restorable) && (
+        <section className="rounded-3xl border border-[#E7C7B4] bg-[#FFF8F4] p-4" aria-live="polite">
+          <p className="text-sm leading-relaxed text-[#8A3E22]" role="status">
+            {notice || 'A Pi payment is waiting. Pay stays off until it is finished, canceled, or restored.'}
+          </p>
+          {signedIn && (
+            <button
+              type="button"
+              onClick={handleRestore}
+              disabled={restoring}
+              className="mt-3 inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl border border-[#1F4D3A] bg-white text-sm font-extrabold text-[#1F4D3A] disabled:opacity-60"
+            >
+              {restoring ? 'Restoring…' : 'Restore purchase'}
+            </button>
+          )}
+        </section>
+      )}
+
       <article className="rounded-3xl border border-[#D5E0D2] bg-white p-4">
         <h2 className="text-lg font-bold">Free shelf</h2>
         <p className="mt-1 text-sm font-bold text-[#1F4D3A]">0.00 PI</p>
@@ -54,11 +106,17 @@ export function PassesPage({
             </ul>
             <button
               type="button"
-              disabled={owned}
-              onClick={() => onCheckout(product.sku)}
+              disabled={owned || payBlocked}
+              onClick={() => {
+                if (isPayBlockedByPendingPayment()) {
+                  refreshPaymentState();
+                  return;
+                }
+                onCheckout(product.sku);
+              }}
               className="mt-3 inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-[#1F4D3A] text-sm font-extrabold text-white disabled:opacity-60"
             >
-              {owned ? 'Unlocked' : `Pay ${prices[product.sku] ?? ''} with Pi`.replace('  ', ' ')}
+              {owned ? 'Unlocked' : payBlocked ? 'Pay unavailable while a Pi payment is open' : `Pay ${prices[product.sku] ?? ''} with Pi`.replace('  ', ' ')}
             </button>
           </article>
         );

@@ -8,7 +8,16 @@ import {
   type PegPayQuote,
   type PegPaySku,
 } from '../utils/pegpay';
-import { initPiSdk, type PiUser } from '../utils/piSdk';
+import {
+  OPEN_PAYMENT_MESSAGE,
+  RESTORE_AVAILABLE_MESSAGE,
+  forgetPendingPayment,
+  initPiSdk,
+  isPayBlockedByPendingPayment,
+  rememberPendingPayment,
+  savePaymentNotice,
+  type PiUser,
+} from '../utils/piSdk';
 
 interface Props {
   sku: PegPaySku | null;
@@ -36,12 +45,14 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [status, setStatus] = useState<'idle' | 'paying' | 'error'>('idle');
   const [message, setMessage] = useState<string | null>(null);
+  const [blockedByPending, setBlockedByPending] = useState(false);
 
   useEffect(() => {
     if (!sku) return;
     setStatus('idle');
     setMessage(null);
     setQuote(null);
+    setBlockedByPending(isPayBlockedByPendingPayment());
     if (!user || !sessionToken) {
       setStatus('error');
       setMessage('Sign in with Pi first so your pass is bound to your Pi account.');
@@ -101,6 +112,12 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
   }
 
   function handlePay() {
+    if (isPayBlockedByPendingPayment()) {
+      setBlockedByPending(true);
+      setStatus('error');
+      setMessage(OPEN_PAYMENT_MESSAGE);
+      return;
+    }
     if (!sku || !quote || !quote.quoteToken || !sessionToken || expired || status === 'paying') return;
     const Pi = (window as unknown as { Pi?: PiPaymentApi }).Pi;
     if (!Pi || typeof Pi.createPayment !== 'function') {
@@ -128,6 +145,7 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
         },
         {
           onReadyForServerApproval: (paymentId) => {
+            rememberPendingPayment({ paymentId, txid: '', sku: currentSku, state: 'open' });
             void (async () => {
               try {
                 const res = await fetch('/api/pegpay/approve', {
@@ -151,6 +169,8 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
             })();
           },
           onReadyForServerCompletion: (paymentId, txid) => {
+            // Record before completion so a failed unlock can be restored without paying again.
+            rememberPendingPayment({ paymentId, txid, sku: currentSku, state: 'awaiting_restore' });
             void (async () => {
               await postAuthedJson('/api/pegpay/complete', { paymentId, txid }, currentSession);
               const result = await verifyPaymentForUnlock({
@@ -160,14 +180,23 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
                 sessionToken: currentSession,
               });
               if (result.verified && result.token && result.sku) {
+                forgetPendingPayment(paymentId);
+                savePaymentNotice(null);
                 onVerified({ sku: result.sku, token: result.token, piPaid: currentQuote.piFormatted });
                 return;
               }
+              savePaymentNotice(RESTORE_AVAILABLE_MESSAGE);
+              setBlockedByPending(true);
               setStatus('error');
-              setMessage(result.reason || 'Payment was not verified. Paid features stay locked.');
+              setMessage(
+                (result.reason || 'Payment was not verified. Paid features stay locked.') +
+                  ' Use Restore purchase on the Passes page. You will not need to pay again.'
+              );
             })();
           },
-          onCancel: () => {
+          onCancel: (paymentId) => {
+            if (paymentId) forgetPendingPayment(paymentId);
+            setBlockedByPending(isPayBlockedByPendingPayment());
             setStatus('error');
             setMessage('Payment canceled. Paid features stay locked.');
           },
@@ -226,7 +255,7 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
 
         <button
           type="button"
-          disabled={!quote || !quote.quoteToken || !sessionToken || expired || status === 'paying'}
+          disabled={!quote || !quote.quoteToken || !sessionToken || expired || status === 'paying' || blockedByPending}
           onClick={handlePay}
           className="mt-4 inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl bg-[#1F4D3A] px-5 text-sm font-extrabold text-white disabled:opacity-50"
         >

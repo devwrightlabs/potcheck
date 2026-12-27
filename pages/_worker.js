@@ -336,7 +336,13 @@ async function validatePaymentAgainstQuote(env, payment, session, opts = {}) {
   }
 
   const metadata = payment.metadata && typeof payment.metadata === 'object' ? payment.metadata : null;
-  const metaSku = metadata && typeof metadata.sku === 'string' ? metadata.sku.trim() : '';
+  let metaSku = metadata && typeof metadata.sku === 'string' ? metadata.sku.trim() : '';
+  if ((!metaSku || !Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, metaSku)) && opts.allowQuoteSkuFallback) {
+    // Restore only: the pass can still be identified by the signed PegPay quote stored with the payment.
+    const fallbackToken = metadata && typeof metadata.quoteToken === 'string' ? metadata.quoteToken.trim() : '';
+    const fallbackQuote = fallbackToken ? await readSignedQuote(env, fallbackToken) : null;
+    if (fallbackQuote) metaSku = fallbackQuote.sku;
+  }
   if (!metaSku || !Object.prototype.hasOwnProperty.call(PEGPAY_SKUS, metaSku)) {
     return { ok: false, status: 402, reason: 'Payment is missing a valid pass SKU.' };
   }
@@ -519,6 +525,66 @@ async function handleVerify(req, env) {
   }
 }
 
+async function handleRestore(req, env) {
+  if (req.method !== 'POST') return json({ verified: false, reason: 'Method not allowed' }, 405);
+  const body = await readJsonBody(req);
+  const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
+  if (!paymentId) {
+    return json({ verified: false, reason: 'Missing payment. Paid features stay locked.' }, 400);
+  }
+  if (!piKey(env) || !entitlementSecret(env)) {
+    return json({ verified: false, reason: 'Payment verification is not configured. Paid features stay locked.' }, 503);
+  }
+  const session = await readSession(env, req, body);
+  if (!session) {
+    return json({ verified: false, reason: 'Sign in with Pi to restore your purchase. Paid features stay locked.' }, 401);
+  }
+  try {
+    // Re-verify the payment with Pi Platform. The pass comes from the payment itself, never from the client.
+    const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId), 'GET');
+    if (!result.ok || !result.data || typeof result.data !== 'object') {
+      return json({ verified: false, reason: 'Payment was not verified. Paid features stay locked.' }, 402);
+    }
+    const payment = result.data;
+    const tx = payment.transaction && typeof payment.transaction === 'object' ? payment.transaction : null;
+    const txid = tx && typeof tx.txid === 'string' ? tx.txid.trim() : '';
+    if (!txid) {
+      return json(
+        {
+          verified: false,
+          open: true,
+          reason: 'This Pi payment has no transaction yet. Finish or cancel it in Pi Wallet, then restore again.',
+        },
+        409
+      );
+    }
+    const now = Date.now();
+    const check = await validatePaymentAgainstQuote(env, payment, session, {
+      paymentId,
+      allowCreatedBeforeExpiry: true,
+      requireVerified: true,
+      allowQuoteSkuFallback: true,
+      now,
+    });
+    if (!check.ok) {
+      return json({ verified: false, reason: check.reason + ' Paid features stay locked.' }, check.status);
+    }
+    const sku = check.sku;
+    const baseMs = check.paymentCreatedMs ?? check.quote.iat;
+    const exp = baseMs + ENTITLEMENT_TTL_MS;
+    if (exp <= now) {
+      return json({ verified: false, reason: 'This pass has expired. Paid features stay locked.' }, 402);
+    }
+    const token = await issueEntitlement(env, { sku, paymentId, uid: session.uid, exp });
+    if (!token) {
+      return json({ verified: false, reason: 'Could not issue a verified unlock. Paid features stay locked.' }, 503);
+    }
+    return json({ verified: true, restored: true, sku, token, exp, attribution: 'Powered by PegPay', custody: 'non-custodial' });
+  } catch {
+    return json({ verified: false, reason: 'Purchase restore failed. Paid features stay locked.' }, 502);
+  }
+}
+
 async function handleEntitlement(req, env) {
   if (req.method !== 'POST') return json({ skus: [], verified: false }, 405);
   const body = await readJsonBody(req);
@@ -611,6 +677,7 @@ async function handleApi(req, url, env) {
   if (p === '/api/pegpay/complete') return handleComplete(req, env);
   if (p === '/api/pegpay/verify') return handleVerify(req, env);
   if (p === '/api/pegpay/entitlement') return handleEntitlement(req, env);
+  if (p === '/api/pegpay/restore') return handleRestore(req, env);
 
   return json({ error: 'API route not found' }, 404);
 }

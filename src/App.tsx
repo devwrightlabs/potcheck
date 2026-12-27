@@ -100,7 +100,20 @@ export function App() {
                   />
                 }
               />
-              <Route path="/passes" element={<PassesPage unlocked={unlocked} onCheckout={setCheckoutSku} />} />
+              <Route
+                path="/passes"
+                element={
+                  <PassesPage
+                    unlocked={unlocked}
+                    onCheckout={setCheckoutSku}
+                    sessionToken={sessionToken}
+                    signedIn={Boolean(user && sessionToken)}
+                    onRestored={() => {
+                      void checkEntitlementTokens(loadEntitlementTokens(), sessionToken).then(setUnlocked);
+                    }}
+                  />
+                }
+              />
               <Route path="/support" element={<SupportPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
