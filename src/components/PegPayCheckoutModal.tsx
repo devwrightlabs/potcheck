@@ -13,6 +13,7 @@ import {
   RESTORE_AVAILABLE_MESSAGE,
   forgetPendingPayment,
   initPiSdk,
+  fetchCheckoutEnabled,
   isPayBlockedByPendingPayment,
   reconcileCurrentPendingPayments,
   reconcilePendingPayment,
@@ -49,6 +50,7 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
   const [status, setStatus] = useState<'idle' | 'paying' | 'error'>('idle');
   const [message, setMessage] = useState<string | null>(null);
   const [blockedByPending, setBlockedByPending] = useState(false);
+  const [checkoutEnabled, setCheckoutEnabled] = useState(false);
 
   useEffect(() => {
     if (!sku) return;
@@ -57,6 +59,8 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
     setQuote(null);
     setActivePaymentUser(user?.uid ?? null);
     setBlockedByPending(isPayBlockedByPendingPayment());
+    setCheckoutEnabled(false);
+    void fetchCheckoutEnabled().then((enabled) => setCheckoutEnabled(enabled));
     if (!user || !sessionToken) {
       setStatus('error');
       setMessage('Sign in with Pi first so your pass is bound to your Pi account.');
@@ -116,6 +120,11 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
   }
 
   function handlePay() {
+    if (!checkoutEnabled) {
+      setStatus('error');
+      setMessage('Checkout is unavailable because payment verification is not configured. Paid features stay locked.');
+      return;
+    }
     if (isPayBlockedByPendingPayment()) {
       setBlockedByPending(true);
       setStatus('error');
@@ -279,12 +288,20 @@ export function PegPayCheckoutModal({ sku, user, sessionToken, onClose, onVerifi
 
         <button
           type="button"
-          disabled={!quote || !quote.quoteToken || !sessionToken || expired || status === 'paying' || blockedByPending}
+          disabled={!checkoutEnabled || !quote || !quote.quoteToken || !sessionToken || expired || status === 'paying' || blockedByPending}
           onClick={handlePay}
           className="mt-4 inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-2xl bg-[#1F4D3A] px-5 text-sm font-extrabold text-white disabled:opacity-50"
         >
           <ShieldCheck className="h-5 w-5" aria-hidden="true" />
-          {status === 'paying' ? 'Waiting for verified payment…' : quote ? `Pay ${quote.piFormatted} with Pi` : sessionToken ? 'Loading quote' : 'Sign in with Pi first'}
+          {!checkoutEnabled
+            ? 'Checkout unavailable'
+            : status === 'paying'
+              ? 'Waiting for verified payment…'
+              : quote
+                ? `Pay ${quote.piFormatted} with Pi`
+                : sessionToken
+                  ? 'Loading quote'
+                  : 'Sign in with Pi first'}
         </button>
         <p className="mt-2.5 text-center text-xs text-[#4E6356]">Powered by PegPay</p>
       </div>

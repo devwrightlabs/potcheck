@@ -626,6 +626,79 @@ async function handleEntitlement(req, env) {
   return json({ skus, verified: skus.length > 0 });
 }
 
+
+function paymentsConfigured(env) {
+  return Boolean(piKey(env) && entitlementSecret(env));
+}
+
+async function handleCheckoutStatus(req, env) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return json({ checkoutEnabled: false }, 405);
+  const checkoutEnabled = paymentsConfigured(env);
+  return json({
+    checkoutEnabled,
+    reason: checkoutEnabled ? null : 'Checkout is unavailable because payment verification is not configured.',
+  });
+}
+
+/**
+ * Report whether a pending Pi payment is cancelled, never approved, or nonexistent.
+ * The client clears a pending record only for those three statuses.
+ * When verification is not configured, or Pi cannot be reached, the status is unknown.
+ */
+async function handlePaymentStatus(req, env) {
+  if (req.method !== 'POST') return json({ status: 'unknown', clear: false }, 405);
+  const body = await readJsonBody(req);
+  const paymentId = body && typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
+  if (!paymentId) return json({ status: 'unknown', clear: false, reason: 'Missing payment.' }, 400);
+  if (!paymentsConfigured(env)) {
+    return json(
+      {
+        status: 'unknown',
+        clear: false,
+        configured: false,
+        reason: 'Payment verification is not configured. Paid features stay locked.',
+      },
+      503
+    );
+  }
+  const session = await readSession(env, req, body);
+  if (!session) {
+    return json({ status: 'unknown', clear: false, reason: 'Sign in with Pi to check this payment.' }, 401);
+  }
+  try {
+    const result = await piPlatform(env, '/v2/payments/' + encodeURIComponent(paymentId), 'GET');
+    if (result.status === 404) {
+      return json({ status: 'nonexistent', clear: true, reason: 'Pi has no record of this payment. You can pay again.' });
+    }
+    if (!result.ok || !result.data || typeof result.data !== 'object') {
+      return json({ status: 'unknown', clear: false, reason: 'Could not check this Pi payment. Paid features stay locked.' }, 502);
+    }
+    const payment = result.data;
+    const payerUid = typeof payment.user_uid === 'string' ? payment.user_uid.trim() : '';
+    const payer = payerUid ? { payerMatches: payerUid === session.uid } : {};
+    const st = payment.status && typeof payment.status === 'object' ? payment.status : {};
+    if (st.cancelled || st.user_cancelled) {
+      return json({ status: 'cancelled', clear: true, ...payer, reason: 'This Pi payment was canceled. You can pay again.' });
+    }
+    const tx = payment.transaction && typeof payment.transaction === 'object' ? payment.transaction : null;
+    const txid = tx && typeof tx.txid === 'string' ? tx.txid.trim() : '';
+    if (st.developer_approved === false && !txid && st.transaction_verified !== true && st.developer_completed !== true) {
+      return json({
+        status: 'never_approved',
+        clear: true,
+        ...payer,
+        reason: 'This Pi payment was never approved. You can pay again.',
+      });
+    }
+    if (!txid) {
+      return json({ status: 'open', clear: false, ...payer, reason: 'This Pi payment is still open.' });
+    }
+    return json({ status: 'completed', clear: false, ...payer, reason: 'This Pi payment was completed. Restore it to unlock the pass.' });
+  } catch {
+    return json({ status: 'unknown', clear: false, reason: 'Could not check this Pi payment. Paid features stay locked.' }, 502);
+  }
+}
+
 async function handleApi(req, url, env) {
   const p = normalizePath(url.pathname);
   const m = req.method;
@@ -671,8 +744,8 @@ async function handleApi(req, url, env) {
     const quote = buildQuote(sku, rateInfo, now);
 
     if (m === 'POST') {
-      if (!entitlementSecret(env)) {
-        return json({ error: 'Signed quotes are not configured.' }, 503);
+      if (!piKey(env) || !entitlementSecret(env)) {
+        return json({ error: 'Checkout is unavailable because payment verification is not configured. Paid features stay locked.' }, 503);
       }
       const session = await readSession(env, req, body, now);
       if (!session) {
@@ -697,6 +770,8 @@ async function handleApi(req, url, env) {
   if (p === '/api/pegpay/verify') return handleVerify(req, env);
   if (p === '/api/pegpay/entitlement') return handleEntitlement(req, env);
   if (p === '/api/pegpay/restore') return handleRestore(req, env);
+  if (p === '/api/pegpay/payment-status') return handlePaymentStatus(req, env);
+  if (p === '/api/pegpay/checkout-status') return handleCheckoutStatus(req, env);
 
   return json({ error: 'API route not found' }, 404);
 }
