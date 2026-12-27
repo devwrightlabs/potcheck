@@ -1,0 +1,709 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addDays,
+  addPlant,
+  applyCareReport,
+  buildIcs,
+  emptyShelf,
+  formatDay,
+  isFertilizeDue,
+  isWaterDue,
+  logCare,
+  planTripCoverage,
+  plantsDueTwice,
+  previewCareReport,
+  sanitizeShelfState,
+  snoozeCare,
+  undoWaterAll,
+  waterAllDue,
+  waterDueDate,
+  fertilizeDueDate,
+} from '../utils/care.ts';
+import {
+  decodeCareReport,
+  decodeSitterPayload,
+  encodeCareReport,
+  encodeSitterPayload,
+  parseCareTimestamp,
+  plantsToSitterCards,
+} from '../utils/shareLinks.ts';
+import { createPegPayQuote, formatPiOnly, hasHomeShelf, hasSitterSeason, PEGPAY_PRODUCTS } from '../utils/pegpay.ts';
+import { getPiInitConfig, isPiSandbox } from '../utils/piSdk.ts';
+import worker from '../../pages/_worker.js';
+
+const today = '2026-12-27';
+const TEST_NOW_MS = Date.parse('2026-12-27T12:00:00.000Z');
+
+function shelfWithTwoDue() {
+  let state = emptyShelf();
+  state = addPlant(state, { name: 'Pothos', room: 'Kitchen', waterEveryDays: 7, fertilizeEveryDays: 30 });
+  state = addPlant(state, { name: 'Fern', room: 'Kitchen', waterEveryDays: 3, fertilizeEveryDays: 21 });
+  state = {
+    ...state,
+    plants: state.plants.map((p, i) => ({
+      ...p,
+      lastWateredAt: i === 0 ? '2026-12-18T09:00:00.000Z' : '2026-12-26T09:00:00.000Z',
+      lastFertilizedAt: i === 0 ? '2026-11-20T09:00:00.000Z' : '2026-12-20T09:00:00.000Z',
+    })),
+  };
+  return state;
+}
+
+describe('care schedule', () => {
+  it('keeps watering and fertilizing due dates separate', () => {
+    const state = shelfWithTwoDue();
+    const pothos = state.plants[0];
+    assert.equal(waterDueDate(pothos, today), '2026-12-25');
+    assert.equal(fertilizeDueDate(pothos, today), '2026-12-20');
+    assert.equal(isWaterDue(pothos, today), true);
+    assert.equal(isFertilizeDue(pothos, today), true);
+    const watered = logCare(state, pothos.id, 'water', '@owner', new Date('2026-12-27T10:00:00'));
+    const after = watered.plants[0];
+    assert.equal(after.lastWateredAt?.slice(0, 10), '2026-12-27');
+    assert.equal(after.lastFertilizedAt?.slice(0, 10), '2026-11-20');
+    assert.equal(watered.events[0].kind, 'water');
+  });
+
+  it('snoozes watering by 2 days without marking it watered', () => {
+    const state = shelfWithTwoDue();
+    const id = state.plants[0].id;
+    const snoozed = snoozeCare(state, id, 'water', '@owner', new Date('2026-12-27T10:00:00'));
+    assert.equal(snoozed.plants[0].waterSnoozeUntil, '2026-12-29');
+    assert.equal(snoozed.plants[0].lastWateredAt?.slice(0, 10), '2026-12-18');
+    assert.equal(isWaterDue(snoozed.plants[0], today), false);
+    assert.equal(snoozed.events[0].note, 'Soil still damp');
+  });
+
+  it('waters every due plant and undoes within 5 minutes only', () => {
+    const state = shelfWithTwoDue();
+    const now = new Date('2026-12-27T10:00:00');
+    const result = waterAllDue(state, '@owner', now);
+    assert.equal(result.wateredIds.length, 1);
+    assert.equal(result.state.plants[0].lastWateredAt?.slice(0, 10), '2026-12-27');
+    const undone = undoWaterAll(result.state, now.getTime() + 4 * 60 * 1000);
+    assert.equal(undone.plants[0].lastWateredAt?.slice(0, 10), '2026-12-18');
+    assert.equal(undone.undo, null);
+
+    const again = waterAllDue(state, '@owner', now);
+    const late = undoWaterAll(again.state, now.getTime() + 5 * 60 * 1000 + 1);
+    assert.equal(late.plants[0].lastWateredAt?.slice(0, 10), '2026-12-27');
+  });
+});
+
+describe('trip coverage planner', () => {
+  it('projects watering days across a trip and flags repeats', () => {
+    const state = shelfWithTwoDue();
+    const days = planTripCoverage(state.plants, '2026-12-27', '2027-01-05', today);
+    const fernWaters = days.flatMap((d) => d.tasks.filter((t) => t.plantName === 'Fern' && t.kind === 'water'));
+    assert.ok(fernWaters.length >= 2);
+    assert.ok(plantsDueTwice(days, 'water').includes('Fern'));
+    const ics = buildIcs(days);
+    assert.match(ics, /BEGIN:VCALENDAR/);
+    assert.match(ics, /Water|Fertilize/);
+    assert.equal(addDays('2026-12-27', 2), '2026-12-29');
+  });
+});
+
+describe('encoded sitter links and sitter report safety', () => {
+  it('round-trips a sitter shelf and rejects damaged codes', () => {
+    const state = shelfWithTwoDue();
+    const encoded = encodeSitterPayload({
+      v: 1,
+      kind: 'sitter',
+      label: 'Weekend sitter',
+      expiresAt: '2027-01-03',
+      createdAt: '2026-12-27T10:00:00.000Z',
+      plants: plantsToSitterCards(state.plants),
+    });
+    const decoded = decodeSitterPayload(encoded);
+    assert.ok(decoded);
+    assert.equal(decoded?.plants.length, 2);
+    assert.equal(decoded?.plants[0].name, 'Pothos');
+    assert.equal(decodeSitterPayload('not-valid'), null);
+    assert.equal(decodeSitterPayload(encoded.slice(0, 8)), null);
+
+    const report = encodeCareReport({
+      v: 1,
+      kind: 'report',
+      by: 'Sam',
+      items: [{ plantId: state.plants[0].id, kind: 'water', action: 'done', at: '2026-12-26T09:00:00.000Z', by: 'Sam' }],
+    });
+    const decodedReport = decodeCareReport(report, TEST_NOW_MS);
+    assert.equal(decodedReport?.items[0].by, 'Sam');
+    assert.equal(decodeCareReport('%%%', TEST_NOW_MS), null);
+  });
+
+  it('rejects invalid timestamps, impossible calendar dates, and future dates in sitter reports', () => {
+    const state = shelfWithTwoDue();
+    const plantId = state.plants[0].id;
+
+    assert.equal(parseCareTimestamp('not-a-date', TEST_NOW_MS), null);
+    assert.equal(parseCareTimestamp('2026-02-31T09:00:00.000Z', TEST_NOW_MS), null);
+    assert.equal(parseCareTimestamp('2026-12-28T09:00:00.000Z', TEST_NOW_MS), null);
+    assert.equal(parseCareTimestamp('2019-01-01T00:00:00.000Z', TEST_NOW_MS), null);
+
+    const badDateReport = encodeCareReport({
+      v: 1,
+      kind: 'report',
+      by: 'Mallory',
+      items: [{ plantId, kind: 'water', action: 'done', at: 'not-a-date', by: 'Mallory' }],
+    });
+    assert.equal(decodeCareReport(badDateReport, TEST_NOW_MS), null);
+
+    const futureReport = encodeCareReport({
+      v: 1,
+      kind: 'report',
+      by: 'Mallory',
+      items: [{ plantId, kind: 'water', action: 'done', at: '2099-01-01T00:00:00.000Z', by: 'Mallory' }],
+    });
+    assert.equal(decodeCareReport(futureReport, TEST_NOW_MS), null);
+  });
+
+  it('never moves latest care date backward, ignores duplicates, and supports preview + Undo', () => {
+    const state = shelfWithTwoDue();
+    const pothos = state.plants[0]; // lastWateredAt = 2026-12-18T09:00:00.000Z
+    const fern = state.plants[1]; // lastWateredAt = 2026-12-26T09:00:00.000Z
+
+    const report = decodeCareReport(
+      encodeCareReport({
+        v: 1,
+        kind: 'report',
+        by: 'Sam',
+        items: [
+          // Newer than Pothos's 12-18 -> advances latest date
+          { plantId: pothos.id, kind: 'water', action: 'done', at: '2026-12-26T15:00:00.000Z', by: 'Sam' },
+          // Duplicate within the same report -> must be ignored
+          { plantId: pothos.id, kind: 'water', action: 'done', at: '2026-12-26T15:00:00.000Z', by: 'Sam' },
+          // Older than Fern's 12-26 -> must NOT move Fern's latest date backward
+          { plantId: fern.id, kind: 'water', action: 'done', at: '2026-12-20T08:00:00.000Z', by: 'Sam' },
+        ],
+      }),
+      TEST_NOW_MS
+    );
+    assert.ok(report);
+
+    const preview = previewCareReport(state, report, TEST_NOW_MS);
+    assert.equal(preview.applicable.length, 2);
+    assert.equal(preview.skippedDuplicates, 1);
+    assert.equal(preview.applicable[0].advancesLatestDate, true);
+    assert.equal(preview.applicable[1].advancesLatestDate, false);
+
+    const applied = applyCareReport(state, report, new Date(TEST_NOW_MS));
+    assert.equal(applied.appliedCount, 2);
+    assert.equal(applied.skippedDuplicates, 1);
+    assert.equal(applied.state.plants[0].lastWateredAt, '2026-12-26T15:00:00.000Z');
+    assert.equal(applied.state.plants[1].lastWateredAt, '2026-12-26T09:00:00.000Z'); // unchanged, never moved backward!
+    assert.ok(applied.state.undo);
+
+    // Re-importing the exact same report ignores all items as duplicates
+    const secondImport = applyCareReport(applied.state, report, new Date(TEST_NOW_MS));
+    assert.equal(secondImport.appliedCount, 0);
+    assert.equal(secondImport.skippedDuplicates, 3);
+
+    // Undo restores original shelf and removes imported events
+    const undone = undoWaterAll(applied.state, TEST_NOW_MS + 60_000);
+    assert.equal(undone.plants[0].lastWateredAt, '2026-12-18T09:00:00.000Z');
+    assert.equal(undone.events.length, state.events.length);
+    assert.equal(undone.undo, null);
+  });
+
+  it('sanitizes corrupted stored shelf data so invalid dates never throw', () => {
+    const cleaned = sanitizeShelfState({
+      version: 1,
+      plants: [
+        {
+          id: 'p1',
+          name: 'Monstera',
+          room: 'Living room',
+          waterEveryDays: 7,
+          fertilizeEveryDays: null,
+          lastWateredAt: 'not-a-valid-date',
+          lastFertilizedAt: '2026-02-31',
+          waterSnoozeUntil: 'garbage',
+          fertilizeSnoozeUntil: null,
+          notes: '',
+          createdAt: 'bad',
+        },
+      ],
+      events: [{ id: 'e1', plantId: 'p1', kind: 'water', action: 'done', at: 'nope', by: 'X' }],
+    });
+    assert.equal(cleaned.plants.length, 1);
+    assert.equal(cleaned.plants[0].lastWateredAt, null);
+    assert.equal(cleaned.plants[0].waterSnoozeUntil, null);
+    assert.equal(cleaned.events.length, 0);
+    assert.equal(waterDueDate(cleaned.plants[0], today), today);
+    assert.equal(formatDay('not-a-date'), 'Unknown date');
+  });
+});
+
+describe('pegpay display and entitlements', () => {
+  it('formats pass prices in Pi only', () => {
+    for (const product of PEGPAY_PRODUCTS) {
+      const label = formatPiOnly(product.usdCents);
+      assert.match(label, / PI$/);
+      assert.equal(label.includes('$'), false);
+      assert.equal(label.includes('USD'), false);
+      assert.equal(label.includes('π'), false);
+    }
+    const quote = createPegPayQuote('home_shelf_pass', 0.05, 1_700_000_000_000);
+    assert.equal(quote.piFormatted.includes('$'), false);
+    assert.ok(quote.piAmount > 0);
+  });
+
+  it('does not treat missing skus as unlocked', () => {
+    assert.equal(hasHomeShelf([]), false);
+    assert.equal(hasSitterSeason([]), false);
+    assert.equal(hasHomeShelf(['sitter_season_pack']), true);
+  });
+
+  it('detects Pi sandbox only for sandbox.minepi.com', () => {
+    assert.equal(isPiSandbox({ hostname: 'sandbox.minepi.com' }), true);
+    assert.equal(isPiSandbox({ hostname: 'potcheck.example' }), false);
+    assert.deepEqual(getPiInitConfig({ hostname: 'sandbox.minepi.com' }), { version: '2.0', sandbox: true });
+  });
+});
+
+describe('worker fail-closed payments, signed quotes, sessions, and headers', () => {
+  const assets = {
+    fetch: async (req: Request) => {
+      const url = new URL(req.url);
+      if (url.pathname === '/index.html' || url.pathname === '/') {
+        return new Response('<html>PotCheck</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('missing', { status: 404, headers: { 'content-type': 'text/plain' } });
+    },
+  };
+
+  const pegpayBinding = {
+    fetch: async () =>
+      new Response(JSON.stringify({ piUsdRate: 0.05 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  };
+
+  const fullEnv = {
+    ASSETS: assets,
+    PEGPAY: pegpayBinding,
+    PI_API_KEY: 'pi-live-key-not-entitlement-secret',
+    ENTITLEMENT_SECRET: 'dedicated-entitlement-secret-32bytes',
+  };
+
+  async function withMockFetch(
+    handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+    fn: () => Promise<void>
+  ) {
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      return handler(url, init);
+    }) as typeof fetch;
+    try {
+      await fn();
+    } finally {
+      globalThis.fetch = orig;
+    }
+  }
+
+  async function signInTestUser(uid: string, username: string) {
+    let sessionToken = '';
+    await withMockFetch(
+      (url) => {
+        if (url === 'https://api.minepi.com/v2/me') {
+          return new Response(JSON.stringify({ uid, username }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+      async () => {
+        const res = await worker.fetch(
+          new Request('https://potcheck.test/api/auth/pi', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ accessToken: 'tok-' + uid }),
+          }),
+          fullEnv
+        );
+        assert.equal(res.status, 200);
+        const data = (await res.json()) as { verified: boolean; sessionToken: string; user: { uid: string } };
+        assert.equal(data.verified, true);
+        assert.equal(data.user.uid, uid);
+        assert.ok(data.sessionToken);
+        sessionToken = data.sessionToken;
+      }
+    );
+    return sessionToken;
+  }
+
+  async function getSignedQuote(sessionToken: string, sku = 'home_shelf_pass') {
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionToken },
+        body: JSON.stringify({ sku }),
+      }),
+      fullEnv
+    );
+    assert.equal(res.status, 200);
+    return (await res.json()) as { quoteId: string; sku: string; piAmount: number; quoteToken: string };
+  }
+
+  it('sets PiNet CSP and 404 noindex', async () => {
+    const home = await worker.fetch(new Request('https://potcheck.test/'), { ASSETS: assets });
+    assert.equal(home.status, 200);
+    assert.match(home.headers.get('content-security-policy') || '', /frame-ancestors 'self' https:\/\/\*\.pinet\.com/);
+    assert.equal(home.headers.get('x-robots-tag'), null);
+    assert.equal(home.headers.get('x-frame-options'), null);
+
+    const missing = await worker.fetch(new Request('https://potcheck.test/no-such-page'), { ASSETS: assets });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('x-robots-tag'), 'noindex, nofollow');
+  });
+
+  it('fails closed when ENTITLEMENT_SECRET is missing even if PI_API_KEY is set', async () => {
+    const envMissingEntitlementSecret = { ASSETS: assets, PEGPAY: pegpayBinding, PI_API_KEY: 'pi-only-secret' };
+
+    const authRes = await worker.fetch(
+      new Request('https://potcheck.test/api/auth/pi', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accessToken: 'tok-1' }),
+      }),
+      envMissingEntitlementSecret
+    );
+    assert.equal(authRes.status, 503);
+
+    const quoteRes = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sku: 'home_shelf_pass' }),
+      }),
+      envMissingEntitlementSecret
+    );
+    assert.equal(quoteRes.status, 503);
+
+    const verifyRes = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/verify', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ paymentId: 'pay_1', sku: 'home_shelf_pass' }),
+      }),
+      envMissingEntitlementSecret
+    );
+    assert.equal(verifyRes.status, 503);
+    assert.equal(((await verifyRes.json()) as { verified: boolean }).verified, false);
+
+    const entRes = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/entitlement', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tokens: ['forged.token'] }),
+      }),
+      envMissingEntitlementSecret
+    );
+    assert.equal(entRes.status, 503);
+    assert.deepEqual(((await entRes.json()) as { skus: string[] }).skus, []);
+  });
+
+  it('refuses to verify payment when Pi API key is absent', async () => {
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/verify', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ paymentId: 'pay_1', sku: 'home_shelf_pass' }),
+      }),
+      { ASSETS: assets, ENTITLEMENT_SECRET: 'only-entitlement' }
+    );
+    assert.equal(res.status, 503);
+    const data = (await res.json()) as { verified: boolean };
+    assert.equal(data.verified, false);
+  });
+
+  it('does not unlock from a forged entitlement token', async () => {
+    const sessionA = await signInTestUser('uid_a', 'alice');
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/pegpay/entitlement', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+        body: JSON.stringify({ tokens: ['forged.token'] }),
+      }),
+      fullEnv
+    );
+    const data = (await res.json()) as { skus: string[] };
+    assert.deepEqual(data.skus, []);
+  });
+
+  it('rejects email login fields', async () => {
+    const res = await worker.fetch(
+      new Request('https://potcheck.test/api/auth/pi', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'a@b.c', password: 'x' }),
+      }),
+      fullEnv
+    );
+    assert.equal(res.status, 400);
+  });
+
+  it('rejects underpayment (e.g. 0.01 PI) and missing amount on approve, complete, and verify', async () => {
+    const sessionA = await signInTestUser('uid_a', 'alice');
+    const quote = await getSignedQuote(sessionA, 'home_shelf_pass'); // 2.99 / 0.05 = 59.80 PI
+    assert.equal(quote.piAmount, 59.8);
+
+    for (const badAmount of [0.01, undefined, null, 0, 59.79]) {
+      let forwarded = false;
+      await withMockFetch(
+        (url, init) => {
+          if (init?.method === 'POST') forwarded = true;
+          if (url === 'https://api.minepi.com/v2/payments/pay_underpaid') {
+            return new Response(
+              JSON.stringify({
+                identifier: 'pay_underpaid',
+                user_uid: 'uid_a',
+                amount: badAmount,
+                metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+                status: { transaction_verified: true, developer_completed: true, cancelled: false },
+                created_at: new Date().toISOString(),
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          return new Response('ok', { status: 200 });
+        },
+        async () => {
+          const approveRes = await worker.fetch(
+            new Request('https://potcheck.test/api/pegpay/approve', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+              body: JSON.stringify({ paymentId: 'pay_underpaid' }),
+            }),
+            fullEnv
+          );
+          assert.equal(approveRes.status, 402);
+          assert.equal(forwarded, false);
+
+          const completeRes = await worker.fetch(
+            new Request('https://potcheck.test/api/pegpay/complete', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+              body: JSON.stringify({ paymentId: 'pay_underpaid', txid: 'tx_1' }),
+            }),
+            fullEnv
+          );
+          assert.equal(completeRes.status, 402);
+          assert.equal(forwarded, false);
+
+          // Even when client omits piAmount entirely, underpayment MUST be rejected
+          const verifyRes = await worker.fetch(
+            new Request('https://potcheck.test/api/pegpay/verify', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+              body: JSON.stringify({ paymentId: 'pay_underpaid', sku: 'home_shelf_pass' }),
+            }),
+            fullEnv
+          );
+          assert.equal(verifyRes.status, 402);
+          const verifyData = (await verifyRes.json()) as { verified: boolean; token?: string };
+          assert.equal(verifyData.verified, false);
+          assert.equal(verifyData.token, undefined);
+        }
+      );
+    }
+  });
+
+  it('rejects payment missing SKU in metadata on approve, complete, and verify', async () => {
+    const sessionA = await signInTestUser('uid_a', 'alice');
+    const quote = await getSignedQuote(sessionA, 'home_shelf_pass');
+    let forwarded = false;
+
+    await withMockFetch(
+      (url, init) => {
+        if (init?.method === 'POST') forwarded = true;
+        if (url === 'https://api.minepi.com/v2/payments/pay_nosku') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pay_nosku',
+              user_uid: 'uid_a',
+              amount: quote.piAmount,
+              metadata: { app: 'potcheck', quoteId: quote.quoteId, quoteToken: quote.quoteToken },
+              status: { transaction_verified: true, developer_completed: true, cancelled: false },
+              created_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('ok', { status: 200 });
+      },
+      async () => {
+        const approveRes = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+            body: JSON.stringify({ paymentId: 'pay_nosku' }),
+          }),
+          fullEnv
+        );
+        assert.equal(approveRes.status, 402);
+        assert.equal(forwarded, false);
+
+        const verifyRes = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+            body: JSON.stringify({ paymentId: 'pay_nosku', sku: 'home_shelf_pass' }),
+          }),
+          fullEnv
+        );
+        assert.equal(verifyRes.status, 402);
+        assert.equal(((await verifyRes.json()) as { verified: boolean }).verified, false);
+      }
+    );
+  });
+
+  it('blocks another user from approving, completing, verifying, or using someone else’s entitlement', async () => {
+    const sessionA = await signInTestUser('uid_a', 'alice');
+    const sessionB = await signInTestUser('uid_b', 'bob');
+    const quoteA = await getSignedQuote(sessionA, 'home_shelf_pass');
+    const createdAt = '2026-12-27T01:00:00.000Z';
+
+    let tokenA = '';
+    await withMockFetch(
+      (url) => {
+        if (url === 'https://api.minepi.com/v2/payments/pay_alice') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pay_alice',
+              user_uid: 'uid_a',
+              amount: quoteA.piAmount,
+              metadata: { app: 'potcheck', sku: 'home_shelf_pass', quoteId: quoteA.quoteId, quoteToken: quoteA.quoteToken },
+              status: { transaction_verified: true, developer_completed: true, cancelled: false },
+              created_at: createdAt,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+      async () => {
+        // Bob tries to approve Alice's payment -> 403
+        const bobApprove = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionB },
+            body: JSON.stringify({ paymentId: 'pay_alice' }),
+          }),
+          fullEnv
+        );
+        assert.equal(bobApprove.status, 403);
+
+        // Bob tries to verify Alice's payment -> 403
+        const bobVerify = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionB },
+            body: JSON.stringify({ paymentId: 'pay_alice', sku: 'home_shelf_pass' }),
+          }),
+          fullEnv
+        );
+        assert.equal(bobVerify.status, 403);
+        assert.equal(((await bobVerify.json()) as { verified: boolean }).verified, false);
+
+        // Alice verifies her own payment -> 200 + bound token
+        const aliceVerify = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+            body: JSON.stringify({ paymentId: 'pay_alice', sku: 'home_shelf_pass' }),
+          }),
+          fullEnv
+        );
+        assert.equal(aliceVerify.status, 200);
+        const aliceData = (await aliceVerify.json()) as { verified: boolean; token: string; exp: number };
+        assert.equal(aliceData.verified, true);
+        assert.ok(aliceData.token);
+        tokenA = aliceData.token;
+
+        // Alice's token unlocks for Alice
+        const aliceEnt = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/entitlement', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+            body: JSON.stringify({ tokens: [tokenA] }),
+          }),
+          fullEnv
+        );
+        assert.deepEqual(((await aliceEnt.json()) as { skus: string[] }).skus, ['home_shelf_pass']);
+
+        // Bob CANNOT use Alice's entitlement token
+        const bobEnt = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/entitlement', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionB },
+            body: JSON.stringify({ tokens: [tokenA] }),
+          }),
+          fullEnv
+        );
+        assert.deepEqual(((await bobEnt.json()) as { skus: string[] }).skus, []);
+      }
+    );
+  });
+
+  it('preserves original expiry when the same user retries verification (repeated redemption)', async () => {
+    const sessionA = await signInTestUser('uid_a', 'alice');
+    const quoteA = await getSignedQuote(sessionA, 'sitter_season_pack');
+    const createdAt = new Date().toISOString();
+
+    await withMockFetch(
+      (url) => {
+        if (url === 'https://api.minepi.com/v2/payments/pay_retry') {
+          return new Response(
+            JSON.stringify({
+              identifier: 'pay_retry',
+              user_uid: 'uid_a',
+              amount: quoteA.piAmount,
+              metadata: { app: 'potcheck', sku: 'sitter_season_pack', quoteId: quoteA.quoteId, quoteToken: quoteA.quoteToken },
+              status: { transaction_verified: true, developer_completed: true, cancelled: false },
+              created_at: createdAt,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      async () => {
+        const first = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+            body: JSON.stringify({ paymentId: 'pay_retry', sku: 'sitter_season_pack' }),
+          }),
+          fullEnv
+        );
+        assert.equal(first.status, 200);
+        const firstData = (await first.json()) as { verified: boolean; token: string; exp: number };
+
+        // Wait a short beat and redeem again
+        await new Promise((r) => setTimeout(r, 25));
+
+        const second = await worker.fetch(
+          new Request('https://potcheck.test/api/pegpay/verify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + sessionA },
+            body: JSON.stringify({ paymentId: 'pay_retry', sku: 'sitter_season_pack' }),
+          }),
+          fullEnv
+        );
+        assert.equal(second.status, 200);
+        const secondData = (await second.json()) as { verified: boolean; token: string; exp: number };
+
+        assert.equal(secondData.verified, true);
+        assert.equal(secondData.exp, firstData.exp);
+        assert.equal(secondData.token, firstData.token);
+      }
+    );
+  });
+});

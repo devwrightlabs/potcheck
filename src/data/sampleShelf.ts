@@ -1,0 +1,43 @@
+import type { Plant } from '../utils/care';
+
+export const SAMPLE_PLANTS: Plant[] = [
+  {
+    id: 'sample-pothos',
+    name: 'Golden Pothos',
+    room: 'Kitchen shelf',
+    waterEveryDays: 7,
+    fertilizeEveryDays: 30,
+    lastWateredAt: '2026-12-18T09:00:00',
+    lastFertilizedAt: '2026-12-01T09:00:00',
+    waterSnoozeUntil: null,
+    fertilizeSnoozeUntil: null,
+    notes: 'Water when the top inch of soil is dry.',
+    createdAt: '2026-12-01T09:00:00',
+  },
+  {
+    id: 'sample-fern',
+    name: 'Boston Fern',
+    room: 'Kitchen shelf',
+    waterEveryDays: 3,
+    fertilizeEveryDays: 21,
+    lastWateredAt: '2026-12-24T09:00:00',
+    lastFertilizedAt: '2026-12-10T09:00:00',
+    waterSnoozeUntil: null,
+    fertilizeSnoozeUntil: null,
+    notes: 'Keep soil lightly moist. Mist if the air is dry.',
+    createdAt: '2026-12-01T09:00:00',
+  },
+  {
+    id: 'sample-snake',
+    name: 'Snake Plant',
+    room: 'Living room',
+    waterEveryDays: 14,
+    fertilizeEveryDays: 60,
+    lastWateredAt: '2026-12-20T09:00:00',
+    lastFertilizedAt: '2026-11-20T09:00:00',
+    waterSnoozeUntil: null,
+    fertilizeSnoozeUntil: null,
+    notes: 'Let soil dry fully between waterings.',
+    createdAt: '2026-12-01T09:00:00',
+  },
+];

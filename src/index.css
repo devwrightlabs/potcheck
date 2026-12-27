@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    overflow-x: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background-color: #e7eee4;
+    color: #1c2b22;
+  }
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #1c2b22 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-full {
+    max-width: 100% !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  .print-break-after {
+    break-after: page;
+    page-break-after: always;
+  }
+}
